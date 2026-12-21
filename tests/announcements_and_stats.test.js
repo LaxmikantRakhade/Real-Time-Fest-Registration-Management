@@ -1,59 +1,35 @@
-const request = require('supertest');
-const { app } = require('../server');
+const { request, app, signIn, eventData, person } = require('./helpers');
 
-describe('--- SEQA Test Suite: Announcements, Winners & Stats Module ---', () => {
+let admin;
+beforeAll(async () => { admin = await signIn('admin'); });
 
-  test('POST /api/announcements should broadcast a new announcement', async () => {
-    const res = await request(app).post('/api/announcements').send({
-      title: '🚨 Venue Relocation',
-      message: 'RoboClash matches shifted to Outdoor Quadrangle Block C due to rain.',
-      type: 'URGENT'
-    });
+test('announcements can be sent, listed and deleted', async () => {
+  const { body } = await admin.post('/api/announcements').send({ title: 'Venue change', message: 'Go to Block C' }).expect(201);
+  expect((await request(app).get('/api/announcements')).body.data[0].title).toBe('Venue change');
+  await admin.delete(`/api/announcements/${body.data.id}`).expect(200);
+  await admin.post('/api/announcements').send({ title: 'x', message: 'y', event_id: 'NOPE' }).expect(404);
+});
 
-    expect(res.status).toBe(201);
-    expect(res.body.success).toBe(true);
-    expect(res.body.data.title).toContain('Venue Relocation');
-  });
+test('publishing a place again replaces the result', async () => {
+  const result = { event_id: 'EVT-CODE-03', position: 1, winner_name: 'Wrong Team', college: 'A' };
+  await admin.post('/api/announcements/winners').send(result).expect(201);
+  await admin.post('/api/announcements/winners').send({ ...result, winner_name: 'Right Team' }).expect(201);
+  const { body } = await request(app).get('/api/announcements/winners').expect(200);
+  expect(body.data.map((winner) => winner.winner_name)).toEqual(['Right Team']);
+  await admin.post('/api/announcements/winners').send({ ...result, position: 4 }).expect(400);
+  await admin.post('/api/announcements/winners').send({ ...result, event_id: 'NOPE' }).expect(404);
+});
 
-  test('GET /api/announcements should list recent announcements', async () => {
-    const res = await request(app).get('/api/announcements');
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(res.body.data.length).toBeGreaterThan(0);
-  });
+test('totals leave out the waitlist, and the CSV is safe to open', async () => {
+  const event = (await admin.post('/api/events').send(eventData({ max_capacity: 1, registration_fee: 100 }))).body.data;
+  await request(app).post('/api/registrations').send(person(event.id, 'Asha', { college: '=HYPERLINK("http://x")' })).expect(201);
+  await request(app).post('/api/registrations').send(person(event.id, 'Bina', { join_waitlist: true })).expect(201);
 
-  test('POST /api/announcements/winners should publish winner results', async () => {
-    const res = await request(app).post('/api/announcements/winners').send({
-      event_id: 'EVT-CODE-03',
-      position: 1,
-      winner_name: 'Quantum Coders',
-      college: 'Harvard Tech',
-      prize_title: '₹20,000 + Gold Trophy'
-    });
+  const { kpis } = (await admin.get('/api/stats/summary').expect(200)).body.data;
+  expect(kpis).toMatchObject({ total_registrations: 1, total_waitlisted: 1, expected_fees: 100, checkin_percentage: 0 });
 
-    expect(res.status).toBe(201);
-    expect(res.body.success).toBe(true);
-    expect(res.body.data.winner_name).toBe('Quantum Coders');
-    expect(res.body.data.position).toBe(1);
-  });
-
-  test('GET /api/stats/summary should return computed KPIs, departments, and event occupancies', async () => {
-    const res = await request(app).get('/api/stats/summary');
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(res.body.data).toHaveProperty('kpis');
-    expect(res.body.data.kpis).toHaveProperty('total_registrations');
-    expect(res.body.data.kpis).toHaveProperty('total_checked_in');
-    expect(res.body.data.kpis).toHaveProperty('checkin_percentage');
-    expect(res.body.data).toHaveProperty('department_breakdown');
-  });
-
-  test('GET /api/stats/export-csv should export CSV attendee data', async () => {
-    const res = await request(app).get('/api/stats/export-csv');
-    expect(res.status).toBe(200);
-    expect(res.headers['content-type']).toContain('text/csv');
-    expect(res.text).toContain('Registration ID');
-    expect(res.text).toContain('Lead Name');
-  });
-
+  const csv = await admin.get('/api/stats/export-csv').expect(200);
+  expect(csv.headers['content-type']).toContain('text/csv');
+  expect(csv.text).toContain('"\'=HYPERLINK(""http://x"")"');
+  expect(csv.text).toContain('"+91 98765 43210"');
 });

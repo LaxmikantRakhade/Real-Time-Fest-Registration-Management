@@ -1,61 +1,55 @@
-const request = require('supertest');
-const { app } = require('../server');
-const db = require('../database');
+const { request, app, signIn, eventData, person } = require('./helpers');
 
-describe('--- SEQA Test Suite: Events Module ---', () => {
+let admin;
+beforeAll(async () => { admin = await signIn('admin'); });
 
-  test('GET /api/events should return list of seeded events with capacity metrics', async () => {
-    const res = await request(app).get('/api/events');
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(Array.isArray(res.body.data)).toBe(true);
-    expect(res.body.data.length).toBeGreaterThan(0);
+const create = async (changes) => (await admin.post('/api/events').send(eventData(changes)).expect(201)).body.data;
 
-    const firstEvent = res.body.data[0];
-    expect(firstEvent).toHaveProperty('id');
-    expect(firstEvent).toHaveProperty('title');
-    expect(firstEvent).toHaveProperty('max_capacity');
-    expect(firstEvent).toHaveProperty('remaining_seats');
-    expect(firstEvent).toHaveProperty('checked_in_count');
-  });
+test('lists the sample events in time order', async () => {
+  const { body } = await request(app).get('/api/events').expect(200);
+  expect(body.data).toHaveLength(7);
+  const times = body.data.map((event) => event.date_time);
+  expect(times).toEqual([...times].sort());
+  expect(times[0]).toMatch(/T09:00$/);
+  expect(body.data[0].has_started).toBe(false);
+});
 
-  test('POST /api/events should validate required fields', async () => {
-    const res = await request(app).post('/api/events').send({
-      title: 'Incomplete Event'
-    });
-    expect(res.status).toBe(400);
-    expect(res.body.success).toBe(false);
-  });
+test('creates an event and accepts the older 12 hour format', async () => {
+  const event = await create({ date_time: '2099-09-14 02:00 PM' });
+  expect(event.id).toMatch(/^EVT-TECH-/);
+  expect(event.date_time).toBe('2099-09-14T14:00');
+});
 
-  test('POST /api/events should create a new event successfully', async () => {
-    const newEvent = {
-      title: 'AI Prompt Engineering Blitz',
-      category: 'Technical',
-      description: 'Test your agent prompting speed.',
-      venue: 'Lab 4, Tech Block',
-      date_time: '2026-09-14 02:00 PM',
-      max_capacity: 10,
-      is_team_event: false,
-      registration_fee: 50,
-      prize_pool: '₹5,000'
-    };
+test.each([
+  ['missing title', { title: '' }],
+  ['unknown category', { category: 'Other' }],
+  ['zero capacity', { max_capacity: 0 }],
+  ['text as capacity', { max_capacity: 'many' }],
+  ['impossible date', { date_time: '2099-02-31T10:00' }],
+  ['negative fee', { registration_fee: -5 }],
+  ['script link as image', { image_url: 'javascript:alert(1)' }],
+  ['reversed team sizes', { is_team_event: true, min_team_size: 4, max_team_size: 2 }]
+])('rejects %s', async (_, changes) => {
+  await admin.post('/api/events').send(eventData(changes)).expect(400);
+});
 
-    const res = await request(app).post('/api/events').send(newEvent);
-    expect(res.status).toBe(201);
-    expect(res.body.success).toBe(true);
-    expect(res.body.data.title).toBe(newEvent.title);
-    expect(res.body.data.id).toMatch(/^EVT-TECH-/);
-  });
+test('updates only the given fields', async () => {
+  const event = await create();
+  const { body } = await admin.put(`/api/events/${event.id}`).send({ venue: 'Hall 9' }).expect(200);
+  expect(body.data).toMatchObject({ venue: 'Hall 9', title: 'Test Event', max_capacity: 2 });
+});
 
-  test('PUT /api/events/:id should update event capacity and details', async () => {
-    const res = await request(app).put('/api/events/EVT-CODE-03').send({
-      max_capacity: 75,
-      venue: 'Main Computing Auditorium'
-    });
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(res.body.data.max_capacity).toBe(75);
-    expect(res.body.data.venue).toBe('Main Computing Auditorium');
-  });
+test('capacity cannot go below confirmed registrations', async () => {
+  const event = await create();
+  for (const name of ['Asha', 'Bina']) await request(app).post('/api/registrations').send(person(event.id, name)).expect(201);
+  await admin.put(`/api/events/${event.id}`).send({ max_capacity: 1 }).expect(400);
+});
 
+test('deleting an event with registrations needs confirmation', async () => {
+  const event = await create();
+  await request(app).post('/api/registrations').send(person(event.id, 'Asha')).expect(201);
+  const { body } = await admin.delete(`/api/events/${event.id}`).expect(409);
+  expect(body.registrations).toBe(1);
+  await admin.delete(`/api/events/${event.id}?force=true`).expect(200);
+  await request(app).get(`/api/events/${event.id}`).expect(404);
 });

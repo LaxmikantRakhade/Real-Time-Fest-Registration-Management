@@ -1,65 +1,89 @@
+require('dotenv').config({ quiet: true });
 const express = require('express');
 const http = require('http');
 const path = require('path');
-const cors = require('cors');
+const helmet = require('helmet');
 const { Server } = require('socket.io');
+const db = require('./database');
+const { sessionFromCookies } = require('./lib/auth');
 
+const isProduction = process.env.NODE_ENV === 'production';
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, {
-  cors: {
-    origin: '*',
-    methods: ['GET', 'POST', 'PUT', 'DELETE']
+const io = new Server(server);
+
+// Behind a hosting proxy the visitor's address comes from X-Forwarded-For.
+if (isProduction) app.set('trust proxy', Number(process.env.TRUST_PROXY || 1));
+
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com'],
+      imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+      connectSrc: ["'self'"],
+      upgradeInsecureRequests: isProduction ? [] : null
+    }
   }
-});
-
-// Middleware
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-// Attach Socket.IO to request object for route handlers
+}));
+app.use(express.json({ limit: '50kb' }));
 app.use((req, res, next) => {
   req.io = io;
   next();
 });
 
-// Static Files
 app.use(express.static(path.join(__dirname, 'public')));
+app.get('/vendor/html5-qrcode.min.js', (req, res) => {
+  res.sendFile(require.resolve('html5-qrcode/html5-qrcode.min.js'), { dotfiles: 'allow' });
+});
 
-// API Routes
+app.get('/api/health', (req, res) => {
+  db.prepare('SELECT 1').get();
+  res.json({ success: true });
+});
+app.use('/api/auth', require('./routes/auth'));
 app.use('/api/events', require('./routes/events'));
 app.use('/api/registrations', require('./routes/registrations'));
 app.use('/api/checkin', require('./routes/checkin'));
 app.use('/api/announcements', require('./routes/announcements'));
 app.use('/api/stats', require('./routes/stats'));
 
-// Root fallback to frontend
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+app.use('/api', (req, res) => {
+  res.status(404).json({ success: false, message: 'Not found' });
 });
 
-// Socket.io Real-Time Connection
+// One place for all errors. Details of unexpected ones stay in the server log.
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  const status = error.status || 500;
+  if (status >= 500) console.error(error);
+  res.status(status).json({
+    success: false,
+    message: status >= 500 ? 'Something went wrong. Please try again.' : error.message,
+    ...error.extra
+  });
+});
+
+// Personal details are only sent to the "staff" room.
 io.on('connection', (socket) => {
-  console.log(`⚡ Client connected: ${socket.id} (Total active: ${io.engine.clientsCount})`);
-
-  // Broadcast live active attendees count
+  if (sessionFromCookies(socket.handshake.headers.cookie)) socket.join('staff');
   io.emit('active_users_count', io.engine.clientsCount);
-
-  socket.on('disconnect', () => {
-    console.log(`🔌 Client disconnected: ${socket.id}`);
-    io.emit('active_users_count', io.engine.clientsCount);
-  });
+  socket.on('disconnect', () => io.emit('active_users_count', io.engine.clientsCount));
 });
 
-const PORT = process.env.PORT || 3000;
+if (require.main === module) {
+  const port = process.env.PORT || 3000;
+  server.listen(port, () => console.log(`PULSE is running at http://localhost:${port}`));
 
-if (process.env.NODE_ENV !== 'test') {
-  server.listen(PORT, () => {
-    console.log(`🚀 Fest Management System running at http://localhost:${PORT}`);
-    console.log(`📊 Admin Dashboard: http://localhost:${PORT}/admin.html`);
-    console.log(`📷 QR Scanner Portal: http://localhost:${PORT}/scanner.html`);
-  });
+  const stop = () => {
+    io.close(() => {
+      db.close();
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
 }
 
 module.exports = { app, server, io };

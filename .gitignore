@@ -1,3 +1,5 @@
 node_modules/
 fest_system.db*
 .DS_Store
+.env
+coverage/

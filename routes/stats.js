@@ -1,144 +1,76 @@
-const express = require('express');
-const router = express.Router();
+const router = require('express').Router();
 const db = require('../database');
+const { requireAdmin } = require('../lib/auth');
+const { EVENT_SELECT } = require('../lib/seats');
 
-// GET /api/stats/summary - Dashboard high-level KPIs and analytics
+router.use(requireAdmin);
+
+const topCounts = (column) => db.prepare(`
+  SELECT ${column}, COUNT(*) AS count FROM registrations WHERE status = 'CONFIRMED'
+  GROUP BY ${column} COLLATE NOCASE ORDER BY count DESC, ${column} LIMIT 6
+`).all();
+
 router.get('/summary', (req, res) => {
-  try {
-    const totalEvents = db.prepare('SELECT COUNT(*) as count FROM events').get().count;
-    const totalCapacity = db.prepare('SELECT SUM(max_capacity) as count FROM events').get().count || 0;
-    const totalRegistrations = db.prepare('SELECT COUNT(*) as count FROM registrations').get().count;
-    const totalCheckedIn = db.prepare('SELECT COUNT(*) as count FROM registrations WHERE checked_in = 1').get().count;
-    
-    // Total revenue generated
-    const revenueRow = db.prepare(`
-      SELECT SUM(e.registration_fee) as total_rev
-      FROM registrations r
-      JOIN events e ON r.event_id = e.id
-    `).get();
-    const totalRevenue = revenueRow ? revenueRow.total_rev || 0 : 0;
+  const totals = db.prepare(`
+    SELECT COUNT(*) AS registrations, COALESCE(SUM(r.checked_in), 0) AS checkedIn,
+      COALESCE(SUM(e.registration_fee), 0) AS fees
+    FROM registrations r JOIN events e ON e.id = r.event_id WHERE r.status = 'CONFIRMED'
+  `).get();
+  const events = db.prepare(`${EVENT_SELECT} ORDER BY e.date_time, e.title`).all();
 
-    // Registrations per Category
-    const categoryBreakdown = db.prepare(`
-      SELECT e.category, COUNT(r.id) as registrations_count, COUNT(DISTINCT e.id) as events_count
-      FROM events e
-      LEFT JOIN registrations r ON e.id = r.event_id
-      GROUP BY e.category
-    `).all();
-
-    // Department breakdown
-    const departmentBreakdown = db.prepare(`
-      SELECT department, COUNT(*) as count
-      FROM registrations
-      GROUP BY department
-      ORDER BY count DESC
-      LIMIT 6
-    `).all();
-
-    // Top Colleges
-    const collegeBreakdown = db.prepare(`
-      SELECT college, COUNT(*) as count
-      FROM registrations
-      GROUP BY college
-      ORDER BY count DESC
-      LIMIT 6
-    `).all();
-
-    // Event-wise live metrics
-    const eventStats = db.prepare(`
-      SELECT 
-        e.id, e.title, e.category, e.max_capacity, e.current_registrations,
-        (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.checked_in = 1) as checked_in,
-        ROUND((CAST(e.current_registrations AS FLOAT) / e.max_capacity) * 100, 1) as occupancy_rate
-      FROM events e
-      ORDER BY e.current_registrations DESC
-    `).all();
-
-    // Recent registrations
-    const recentRegistrations = db.prepare(`
-      SELECT r.id, r.participant_name, r.college, r.registration_time, r.checked_in, e.title as event_title
-      FROM registrations r
-      JOIN events e ON r.event_id = e.id
-      ORDER BY r.registration_time DESC
-      LIMIT 8
-    `).all();
-
-    res.json({
-      success: true,
-      data: {
-        kpis: {
-          total_events: totalEvents,
-          total_capacity: totalCapacity,
-          total_registrations: totalRegistrations,
-          total_checked_in: totalCheckedIn,
-          checkin_percentage: totalRegistrations > 0 ? Math.round((totalCheckedIn / totalRegistrations) * 100) : 0,
-          total_revenue: totalRevenue
-        },
-        category_breakdown: categoryBreakdown,
-        department_breakdown: departmentBreakdown,
-        college_breakdown: collegeBreakdown,
-        event_stats: eventStats,
-        recent_registrations: recentRegistrations
-      }
-    });
-
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
+  res.json({
+    success: true,
+    data: {
+      kpis: {
+        total_events: events.length,
+        total_capacity: events.reduce((sum, event) => sum + event.max_capacity, 0),
+        total_registrations: totals.registrations,
+        total_waitlisted: events.reduce((sum, event) => sum + event.waitlist_count, 0),
+        total_checked_in: totals.checkedIn,
+        checkin_percentage: totals.registrations ? Math.round((totals.checkedIn / totals.registrations) * 100) : 0,
+        expected_fees: totals.fees
+      },
+      department_breakdown: topCounts('department'),
+      college_breakdown: topCounts('college'),
+      event_stats: events
+    }
+  });
 });
 
-// GET /api/stats/export-csv - Export all attendee registrations to CSV
+const CSV_COLUMNS = [
+  ['Registration ID', 'id'], ['Event', 'event_title'], ['Category', 'category'], ['Status', 'status'],
+  ['Lead Name', 'participant_name'], ['Email', 'email'], ['Phone', 'phone'], ['College', 'college'],
+  ['Department', 'department'], ['Year', 'year'], ['Team Name', 'team_name'], ['Team Members', 'members'],
+  ['Checked In', 'checked_in'], ['Check-in Time', 'checkin_time'], ['Registered At', 'registration_time']
+];
+
+// A leading quote stops spreadsheets from running a cell as a formula.
+// Plain phone numbers such as +91 98765 43210 are left alone.
+function csvCell(value) {
+  const text = String(value ?? '');
+  const isFormula = /^[=+\-@\t\r]/.test(text) && !/^\+[\d\s()-]+$/.test(text);
+  return `"${(isFormula ? `'${text}` : text).replace(/"/g, '""')}"`;
+}
+
 router.get('/export-csv', (req, res) => {
-  try {
-    const rows = db.prepare(`
-      SELECT 
-        r.id AS "Registration ID",
-        e.title AS "Event",
-        e.category AS "Category",
-        r.participant_name AS "Lead Name",
-        r.email AS "Email",
-        r.phone AS "Phone",
-        r.college AS "College",
-        r.department AS "Department",
-        r.year AS "Year",
-        COALESCE(r.team_name, 'N/A') AS "Team Name",
-        CASE WHEN r.checked_in = 1 THEN 'Yes' ELSE 'No' END AS "Checked In",
-        COALESCE(r.checkin_time, 'N/A') AS "Check-in Timestamp",
-        r.registration_time AS "Registered At"
-      FROM registrations r
-      JOIN events e ON r.event_id = e.id
-      ORDER BY r.registration_time DESC
-    `).all();
+  const rows = db.prepare(`
+    SELECT r.*, e.title AS event_title, e.category
+    FROM registrations r JOIN events e ON e.id = r.event_id
+    ORDER BY r.registration_time DESC, r.rowid DESC
+  `).all().map((row) => ({
+    ...row,
+    members: JSON.parse(row.team_members_json || '[]').map((member) => member.name || member).join('; '),
+    checked_in: row.checked_in ? 'Yes' : 'No'
+  }));
+  const lines = [
+    CSV_COLUMNS.map(([header]) => header),
+    ...rows.map((row) => CSV_COLUMNS.map(([, key]) => row[key]))
+  ].map((cells) => cells.map(csvCell).join(','));
 
-    const defaultHeaders = [
-      'Registration ID', 'Event', 'Category', 'Lead Name', 
-      'Email', 'Phone', 'College', 'Department', 'Year', 
-      'Team Name', 'Checked In', 'Check-in Timestamp', 'Registered At'
-    ];
-
-    let csvContent = '';
-    if (rows.length === 0) {
-      csvContent = defaultHeaders.join(',') + '\n';
-    } else {
-      const headers = Object.keys(rows[0]);
-      csvContent = [
-        headers.join(','),
-        ...rows.map(row => 
-          headers.map(header => {
-            const val = row[header] ? String(row[header]).replace(/"/g, '""') : '';
-            return `"${val}"`;
-          }).join(',')
-        )
-      ].join('\n');
-    }
-
-    res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', `attachment; filename="fest_registrations_${Date.now()}.csv"`);
-    res.status(200).send(csvContent);
-
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
+  res.set('Content-Type', 'text/csv; charset=utf-8');
+  res.attachment(`pulse-registrations-${new Date().toISOString().slice(0, 10)}.csv`);
+  // The byte order mark lets Excel read names in Hindi and other scripts.
+  res.send(`\uFEFF${lines.join('\r\n')}\r\n`);
 });
 
 module.exports = router;

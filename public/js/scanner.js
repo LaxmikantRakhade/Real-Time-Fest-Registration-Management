@@ -1,344 +1,123 @@
-const socket = io();
+let scanner = null;
+let audio = null;
+let lastScan = { text: '', time: 0 };
 
-// State
-let html5QrCode = null;
-let currentPassData = null;
-let isScanning = false;
-let recentCheckins = [];
+function beep(isGood) {
+  audio ??= new AudioContext();
+  const oscillator = audio.createOscillator();
+  const volume = audio.createGain();
+  oscillator.type = isGood ? 'sine' : 'sawtooth';
+  oscillator.frequency.setValueAtTime(isGood ? 660 : 170, audio.currentTime);
+  if (isGood) oscillator.frequency.setValueAtTime(990, audio.currentTime + 0.1);
+  volume.gain.setValueAtTime(0.25, audio.currentTime);
+  volume.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.4);
+  oscillator.connect(volume).connect(audio.destination);
+  oscillator.start();
+  oscillator.stop(audio.currentTime + 0.4);
+}
 
-// DOM Elements
-const manualPassInput = document.getElementById('manual-pass-input');
-const verifyResultCard = document.getElementById('verify-result-card');
-const verifyEmptyState = document.getElementById('verify-empty-state');
-const checkinHistoryList = document.getElementById('checkin-history-list');
-const cameraStatusBadge = document.getElementById('camera-status-badge');
-const startScannerBtn = document.getElementById('start-scanner-btn');
+function showVerdict(tone, title, body = '') {
+  $('#verdict').className = `verdict ${tone}`;
+  $('#verdict').innerHTML = `<h2>${escapeHtml(title)}</h2>${body}`;
+  $('#verdict').scrollIntoView({ block: 'nearest' });
+}
 
-document.addEventListener('DOMContentLoaded', () => {
-  setupScannerEvents();
-  setupAudioContext();
+function passDetails(pass) {
+  const members = pass.team_members.map((member) => member.name);
+  return `
+    <p><strong>${escapeHtml(pass.event_title)}</strong><br>${escapeHtml(formatDate(pass.date_time))}, ${escapeHtml(pass.venue)}</p>
+    <p class="small">${escapeHtml(pass.college)}, ${escapeHtml(pass.department)}<br><span class="mono">${escapeHtml(pass.id)}</span></p>
+    ${pass.team_name ? `<p class="small">Team ${escapeHtml(pass.team_name)}${members.length ? `: ${escapeHtml(members.join(', '))}` : ''}</p>` : ''}
+    ${pass.registration_fee ? `<p><strong>Collect ₹${pass.registration_fee}</strong></p>` : ''}`;
+}
+
+async function checkPass(value) {
+  try {
+    const { data: pass } = await api('/api/checkin/verify', { body: { qr_data: value } });
+    if (pass.already_checked_in) {
+      beep(false);
+      showVerdict('bad', 'Already used', `<p>${escapeHtml(pass.participant_name)} came in at ${formatTime(pass.checkin_time)}.</p>${passDetails(pass)}`);
+    } else if (pass.status !== 'CONFIRMED') {
+      beep(false);
+      showVerdict('bad', pass.status === 'WAITLISTED' ? 'Still on the waitlist' : 'Registration cancelled', `<p>${escapeHtml(pass.participant_name)}</p>${passDetails(pass)}`);
+    } else {
+      showVerdict('', pass.participant_name, `${passDetails(pass)}
+        <button class="btn block" type="button" data-admit="${escapeHtml(pass.id)}">Let in</button>`);
+      $('[data-admit]').focus();
+    }
+  } catch (error) {
+    if (error.status === 401) location.reload();
+    beep(false);
+    showVerdict('bad', 'Pass not accepted', `<p>${escapeHtml(error.message)}</p>`);
+  }
+}
+
+$('#verdict').addEventListener('click', async (event) => {
+  const id = event.target.dataset.admit;
+  if (!id) return;
+  event.target.disabled = true;
+  try {
+    const { data, event_stats: stats } = await api('/api/checkin/confirm', { body: { pass_id: id } });
+    beep(true);
+    showVerdict('good', `${data.participant_name} is in`,
+      `<p>${stats.total_checked_in} of ${stats.total_registered} have arrived for ${escapeHtml(data.event_title)}.</p>`);
+  } catch (error) {
+    beep(false);
+    showVerdict('bad', 'Do not let in', `<p>${escapeHtml(error.message)}</p>`);
+  }
 });
 
-function setupScannerEvents() {
-  const manualForm = document.getElementById('manual-lookup-form');
-  if (manualForm) {
-    manualForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const code = manualPassInput.value.trim();
-      if (code) verifyPass(code);
-    });
-  }
+$('#manual-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = event.target.elements.pass_id;
+  await checkPass(input.value.trim());
+  input.value = '';
+});
 
-  if (startScannerBtn) {
-    startScannerBtn.addEventListener('click', toggleScanner);
-  }
-
-  socket.on('participant_checked_in', (data) => {
-    addRecentCheckin(data);
-  });
+function onScan(text) {
+  // The camera reads the same code many times a second.
+  if (text === lastScan.text && Date.now() - lastScan.time < 4000) return;
+  lastScan = { text, time: Date.now() };
+  checkPass(text);
 }
 
-// Audio Feedback System using Web Audio API (Zero external assets needed)
-let audioCtx;
-function setupAudioContext() {
+$('#camera').addEventListener('click', async (event) => {
+  const button = event.target;
+  button.disabled = true;
   try {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  } catch (e) {
-    console.warn('Web Audio not supported');
-  }
-}
-
-function playSuccessChime() {
-  if (!audioCtx) return;
-  if (audioCtx.state === 'suspended') audioCtx.resume();
-  
-  const now = audioCtx.currentTime;
-  const osc1 = audioCtx.createOscillator();
-  const osc2 = audioCtx.createOscillator();
-  const gain = audioCtx.createGain();
-
-  osc1.type = 'triangle';
-  osc2.type = 'sine';
-  osc1.frequency.setValueAtTime(587.33, now); // D5
-  osc1.frequency.setValueAtTime(880.00, now + 0.1); // A5
-  osc2.frequency.setValueAtTime(1174.66, now + 0.2); // D6
-
-  gain.gain.setValueAtTime(0.3, now);
-  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
-
-  osc1.connect(gain);
-  osc2.connect(gain);
-  gain.connect(audioCtx.destination);
-
-  osc1.start(now);
-  osc2.start(now + 0.1);
-  osc1.stop(now + 0.6);
-  osc2.stop(now + 0.6);
-}
-
-function playWarningBuzzer() {
-  if (!audioCtx) return;
-  if (audioCtx.state === 'suspended') audioCtx.resume();
-
-  const now = audioCtx.currentTime;
-  const osc = audioCtx.createOscillator();
-  const gain = audioCtx.createGain();
-
-  osc.type = 'sawtooth';
-  osc.frequency.setValueAtTime(160, now);
-  osc.frequency.setValueAtTime(120, now + 0.15);
-
-  gain.gain.setValueAtTime(0.4, now);
-  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-
-  osc.connect(gain);
-  gain.connect(audioCtx.destination);
-
-  osc.start(now);
-  osc.stop(now + 0.45);
-}
-
-// HTML5 QR Scanner
-async function toggleScanner() {
-  if (isScanning) {
-    stopScanner();
-  } else {
-    startScanner();
-  }
-}
-
-async function startScanner() {
-  try {
-    if (!window.Html5Qrcode) {
-      alert('QR Scanner library is loading. Please try in a moment.');
-      return;
+    if (scanner) {
+      await scanner.stop();
+      scanner = null;
+      $('#reader').innerHTML = '<p class="muted">Camera is off</p>';
+    } else {
+      $('#reader').innerHTML = '';
+      const next = new Html5Qrcode('reader');
+      const qrbox = (width, height) => {
+        const size = Math.max(50, Math.floor(Math.min(width, height) * 0.75));
+        return { width: size, height: size };
+      };
+      await next.start({ facingMode: 'environment' }, { fps: 10, qrbox }, onScan, () => {});
+      scanner = next;
     }
-
-    html5QrCode = new Html5Qrcode("reader");
-    const qrConfig = { fps: 10, qrbox: { width: 250, height: 250 } };
-
-    await html5QrCode.start(
-      { facingMode: "environment" },
-      qrConfig,
-      onScanSuccess,
-      onScanError
-    );
-
-    isScanning = true;
-    startScannerBtn.innerText = '⏹️ Stop Camera';
-    startScannerBtn.className = 'btn btn-secondary';
-    cameraStatusBadge.innerText = '📷 Camera Active';
-    cameraStatusBadge.style.color = 'var(--accent-emerald)';
-  } catch (err) {
-    console.error('Camera Start Error:', err);
-    alert('Unable to access camera. Please allow camera permissions or use the manual Pass ID lookup below.');
+  } catch {
+    $('#reader').innerHTML = '<p class="muted">The camera could not start. Allow camera access, or type the pass ID.</p>';
   }
+  button.textContent = scanner ? 'Stop camera' : 'Start camera';
+  button.disabled = false;
+});
+
+async function loadRecent() {
+  const { data } = await api('/api/checkin/recent').catch(() => ({ data: null }));
+  if (!data) return;
+  $('#recent').innerHTML = data.map((item) => `<li><span><strong>${escapeHtml(item.participant_name)}</strong><br>
+    <span class="muted small">${escapeHtml(item.event_title)}</span></span><span class="nowrap">${formatTime(item.checkin_time)}</span></li>`).join('')
+    || '<li class="muted">Nobody has arrived yet</li>';
 }
 
-async function stopScanner() {
-  if (html5QrCode) {
-    try {
-      await html5QrCode.stop();
-      html5QrCode.clear();
-    } catch (e) {
-      console.warn(e);
-    }
-  }
-  isScanning = false;
-  startScannerBtn.innerText = '📹 Start Camera Scanner';
-  startScannerBtn.className = 'btn btn-primary';
-  cameraStatusBadge.innerText = 'Idle';
-  cameraStatusBadge.style.color = 'var(--text-muted)';
-}
-
-let lastScannedText = '';
-let scanCooldown = false;
-
-function onScanSuccess(decodedText) {
-  if (scanCooldown || decodedText === lastScannedText) return;
-  
-  scanCooldown = true;
-  lastScannedText = decodedText;
-  verifyPass(decodedText);
-
-  setTimeout(() => {
-    scanCooldown = false;
-    lastScannedText = '';
-  }, 3000);
-}
-
-function onScanError(errorMessage) {
-  // Ignored for continuous scanning frames
-}
-
-// Verify Pass against Backend
-async function verifyPass(codeOrJson) {
-  try {
-    const res = await fetch('/api/checkin/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ qr_data: codeOrJson })
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      playWarningBuzzer();
-      showScanError(data.message || 'Invalid Pass');
-      return;
-    }
-
-    currentPassData = data.data;
-    renderVerificationCard(currentPassData);
-
-    if (currentPassData.already_checked_in) {
-      playWarningBuzzer();
-    }
-  } catch (err) {
-    playWarningBuzzer();
-    showScanError(err.message);
-  }
-}
-
-function renderVerificationCard(pass) {
-  verifyEmptyState.style.display = 'none';
-  verifyResultCard.style.display = 'block';
-
-  const isAlready = pass.already_checked_in;
-
-  let teamSection = '';
-  if (pass.is_team_event && pass.team_members && pass.team_members.length > 0) {
-    teamSection = `
-      <div style="background: rgba(0,0,0,0.3); border-radius: var(--radius-sm); padding: 0.75rem 1rem; margin-top: 1rem;">
-        <div style="font-size: 0.8rem; font-weight: 700; color: var(--accent-cyan); margin-bottom: 0.5rem;">
-          👥 Team: ${escapeHtml(pass.team_name || 'Team Entry')}
-        </div>
-        <div style="font-size: 0.8rem; color: var(--text-secondary);">
-          ${pass.team_members.map((m, idx) => `<div>#${idx + 2} ${escapeHtml(m.name || m)}</div>`).join('')}
-        </div>
-      </div>
-    `;
-  }
-
-  verifyResultCard.innerHTML = `
-    <div class="glass" style="padding: 1.75rem; border-radius: var(--radius-lg); border: 2px solid ${isAlready ? 'var(--accent-rose)' : 'var(--accent-emerald)'};">
-      
-      <!-- Status Badge -->
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-        <span style="font-family: monospace; font-size: 1.1rem; font-weight: 800; color: var(--accent-cyan);">
-          #${escapeHtml(pass.id)}
-        </span>
-        <span class="live-badge" style="background: ${isAlready ? 'rgba(244,63,94,0.15)' : 'rgba(16,185,129,0.15)'}; color: ${isAlready ? 'var(--accent-rose)' : 'var(--accent-emerald)'}; border-color: ${isAlready ? 'rgba(244,63,94,0.3)' : 'rgba(16,185,129,0.3)'};">
-          ${isAlready ? '⚠️ ALREADY CHECKED IN' : '🟢 VERIFIED & VALID'}
-        </span>
-      </div>
-
-      <!-- Participant Details -->
-      <div style="display: flex; gap: 1rem; align-items: center; margin-bottom: 1.25rem;">
-        <div style="width: 54px; height: 54px; border-radius: 50%; background: var(--gradient-brand); display: flex; align-items: center; justify-content: center; font-size: 1.5rem; color: #fff; font-weight: 800;">
-          ${escapeHtml(pass.participant_name.charAt(0).toUpperCase())}
-        </div>
-        <div>
-          <h2 style="font-size: 1.35rem; font-weight: 800; color: #fff; line-height: 1.2;">${escapeHtml(pass.participant_name)}</h2>
-          <p style="font-size: 0.85rem; color: var(--text-secondary);">${escapeHtml(pass.college)} • ${escapeHtml(pass.department)}</p>
-        </div>
-      </div>
-
-      <!-- Event info -->
-      <div style="background: rgba(15, 23, 42, 0.6); padding: 1rem; border-radius: var(--radius-sm); font-size: 0.85rem; margin-bottom: 1rem;">
-        <div style="color: var(--text-muted); font-size: 0.75rem; text-transform: uppercase;">Event Registered</div>
-        <div style="font-size: 1rem; font-weight: 700; color: #fff; margin: 2px 0;">${escapeHtml(pass.event_title)}</div>
-        <div style="color: var(--text-secondary);">📍 ${escapeHtml(pass.venue)} • ⏰ ${escapeHtml(pass.date_time)}</div>
-      </div>
-
-      ${teamSection}
-
-      ${isAlready ? `
-        <div style="background: rgba(244, 63, 94, 0.1); border: 1px solid rgba(244, 63, 94, 0.3); color: #fecdd3; padding: 0.75rem 1rem; border-radius: var(--radius-sm); font-size: 0.85rem; margin-top: 1rem;">
-          🚫 <strong>DUPLICATE ENTRY ALERT:</strong> This pass was already used for check-in on ${new Date(pass.checkin_time).toLocaleString()}.
-        </div>
-      ` : `
-        <button class="btn btn-success" style="width: 100%; padding: 0.9rem; margin-top: 1.25rem; font-size: 1rem; font-weight: 700;" onclick="confirmCheckin('${pass.id}')">
-          ✅ Confirm Check-In & Admit Attendee
-        </button>
-      `}
-    </div>
-  `;
-}
-
-// Confirm Check-In
-window.confirmCheckin = async function(passId) {
-  try {
-    const res = await fetch('/api/checkin/confirm', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pass_id: passId })
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      playWarningBuzzer();
-      alert(data.message || 'Check-in failed');
-      return;
-    }
-
-    playSuccessChime();
-    
-    // Update view
-    currentPassData.already_checked_in = true;
-    currentPassData.checkin_time = new Date().toISOString();
-    renderVerificationCard(currentPassData);
-
-  } catch (err) {
-    alert(err.message);
-  }
-};
-
-function showScanError(msg) {
-  verifyEmptyState.style.display = 'none';
-  verifyResultCard.style.display = 'block';
-  verifyResultCard.innerHTML = `
-    <div class="glass" style="padding: 2rem; text-align: center; border-radius: var(--radius-lg); border: 2px solid var(--accent-rose);">
-      <div style="font-size: 3rem; margin-bottom: 0.5rem;">❌</div>
-      <h3 style="font-size: 1.25rem; color: var(--accent-rose); font-weight: 800; margin-bottom: 0.5rem;">Pass Verification Failed</h3>
-      <p style="color: var(--text-secondary); font-size: 0.9rem;">${escapeHtml(msg)}</p>
-      <button class="btn btn-secondary" style="margin-top: 1.25rem;" onclick="resetScannerView()">Try Another Code</button>
-    </div>
-  `;
-}
-
-window.resetScannerView = function() {
-  verifyResultCard.style.display = 'none';
-  verifyEmptyState.style.display = 'block';
-  if (manualPassInput) manualPassInput.value = '';
-};
-
-function addRecentCheckin(data) {
-  recentCheckins.unshift(data);
-  if (recentCheckins.length > 8) recentCheckins.pop();
-
-  if (checkinHistoryList) {
-    checkinHistoryList.innerHTML = recentCheckins.map(item => `
-      <li style="display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 0; border-bottom: 1px solid var(--glass-border); font-size: 0.85rem;">
-        <div>
-          <strong style="color: #fff;">${escapeHtml(item.participant_name)}</strong>
-          <div style="font-size: 0.75rem; color: var(--text-muted);">${escapeHtml(item.event_title)}</div>
-        </div>
-        <div style="text-align: right;">
-          <span class="live-badge" style="font-size: 0.7rem; padding: 2px 6px;">Admitted</span>
-          <div style="font-size: 0.7rem; color: var(--text-muted);">${new Date(item.checkin_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
-        </div>
-      </li>
-    `).join('');
-  }
-}
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return String(str).replace(/[&<>"']/g, m => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  })[m]);
-}
+startStaffPage(['admin', 'volunteer'], (role) => {
+  if (role !== 'admin') $('.site-nav a[href="/admin.html"]').hidden = true;
+  const socket = io();
+  socket.on('connect', loadRecent);
+  socket.on('participant_checked_in', loadRecent);
+  socket.on('registrations_changed', loadRecent);
+});
