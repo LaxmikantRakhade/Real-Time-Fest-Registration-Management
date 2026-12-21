@@ -1,10 +1,11 @@
 const Database = require('better-sqlite3');
 const path = require('path');
 const { randomUUID } = require('crypto');
+const { normalizeDateTime, localNow } = require('./lib/time');
 
-const dbPath = process.env.NODE_ENV === 'test' 
-  ? ':memory:' 
-  : path.join(__dirname, 'fest_system.db');
+const dbPath = process.env.DB_PATH || (process.env.NODE_ENV === 'test'
+  ? ':memory:'
+  : path.join(__dirname, 'fest_system.db'));
 
 const db = new Database(dbPath);
 
@@ -47,6 +48,7 @@ function initDb() {
       registration_time DATETIME DEFAULT CURRENT_TIMESTAMP,
       checked_in INTEGER DEFAULT 0,
       checkin_time DATETIME,
+      status TEXT NOT NULL DEFAULT 'CONFIRMED',
       FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
     );
 
@@ -71,6 +73,8 @@ function initDb() {
     );
   `);
 
+  migrate();
+
   // Check if events exist, if not seed initial fest events
   const count = db.prepare('SELECT COUNT(*) as count FROM events').get().count;
   if (count === 0) {
@@ -78,7 +82,34 @@ function initDb() {
   }
 }
 
+// Upgrades databases created by version 1.
+function migrate() {
+  const columns = db.pragma('table_info(registrations)').map((column) => column.name);
+  if (!columns.includes('status')) {
+    db.exec("ALTER TABLE registrations ADD COLUMN status TEXT NOT NULL DEFAULT 'CONFIRMED'");
+  }
+
+  const setDate = db.prepare('UPDATE events SET date_time = ? WHERE id = ?');
+  for (const event of db.prepare('SELECT id, date_time FROM events').all()) {
+    const normalized = normalizeDateTime(event.date_time);
+    if (normalized && normalized !== event.date_time) setDate.run(normalized, event.id);
+  }
+
+  db.exec('CREATE INDEX IF NOT EXISTS registrations_by_event ON registrations (event_id, status)');
+  try {
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS one_active_registration
+      ON registrations (event_id, email) WHERE status != 'CANCELLED'
+    `);
+  } catch (error) {
+    console.warn(`Existing duplicate registrations found, unique index skipped: ${error.message}`);
+  }
+}
+
 function seedEvents() {
+  // Sample events always start three weeks after the first run.
+  const dayOne = localNow(21).slice(0, 10);
+  const dayTwo = localNow(22).slice(0, 10);
   const seedList = [
     {
       id: 'EVT-HACK-01',
@@ -86,7 +117,7 @@ function seedEvents() {
       category: 'Technical',
       description: 'Build futuristic software and hardware solutions addressing AI, Climate, and FinTech problems within 24 hours of non-stop innovation.',
       venue: 'Turing Innovation Lab, Block B',
-      date_time: '2026-09-12 09:00 AM',
+      date_time: `${dayOne}T09:00`,
       max_capacity: 40,
       is_team_event: 1,
       min_team_size: 2,
@@ -101,7 +132,7 @@ function seedEvents() {
       category: 'Technical',
       description: 'Design and command your battle-ready bot in an intense obstacle-filled destruction arena.',
       venue: 'Central Open Quadrangle',
-      date_time: '2026-09-12 02:00 PM',
+      date_time: `${dayOne}T14:00`,
       max_capacity: 25,
       is_team_event: 1,
       min_team_size: 2,
@@ -116,7 +147,7 @@ function seedEvents() {
       category: 'Technical',
       description: 'Fast-paced algorithmic programming contest. Solve tricky data structure challenges before the clock runs out!',
       venue: 'Computer Center 3, 2nd Floor',
-      date_time: '2026-09-12 11:30 AM',
+      date_time: `${dayOne}T11:30`,
       max_capacity: 60,
       is_team_event: 0,
       min_team_size: 1,
@@ -131,7 +162,7 @@ function seedEvents() {
       category: 'Cultural',
       description: 'Electrifying live rock & fusion band competition. Bring your instruments and rock the crowd with high-voltage tunes.',
       venue: 'Main University Amphitheatre',
-      date_time: '2026-09-12 05:30 PM',
+      date_time: `${dayOne}T17:30`,
       max_capacity: 15,
       is_team_event: 1,
       min_team_size: 3,
@@ -146,7 +177,7 @@ function seedEvents() {
       category: 'Cultural',
       description: 'Solo & Group freestyle dance face-off. Show your rhythm, sync, and energy on the main stage.',
       venue: 'Auditorium Hall A',
-      date_time: '2026-09-13 10:00 AM',
+      date_time: `${dayTwo}T10:00`,
       max_capacity: 30,
       is_team_event: 1,
       min_team_size: 1,
@@ -161,7 +192,7 @@ function seedEvents() {
       category: 'Gaming',
       description: 'High-stakes 5v5 tactical shooter and battle royale championship with live shoutcasting on huge screens.',
       venue: 'E-Sports Arena / Media Hub',
-      date_time: '2026-09-13 01:00 PM',
+      date_time: `${dayTwo}T13:00`,
       max_capacity: 32,
       is_team_event: 1,
       min_team_size: 4,
@@ -176,7 +207,7 @@ function seedEvents() {
       category: 'Workshop',
       description: 'Hands-on practical workshop exploring LLMs, Multi-Agent pipelines, and real-time inference systems.',
       venue: 'Seminar Hall 2',
-      date_time: '2026-09-13 03:00 PM',
+      date_time: `${dayTwo}T15:00`,
       max_capacity: 50,
       is_team_event: 0,
       min_team_size: 1,
@@ -211,8 +242,8 @@ function seedEvents() {
     VALUES (?, ?, ?, ?)
   `).run(
     'ANN-' + randomUUID().substring(0, 8),
-    '🎉 Welcome to PULSE 2026!',
-    'Registrations are officially live for all Technical, Cultural, Gaming, and Workshop events. Book your slots before capacity runs out!',
+    'Welcome to PULSE!',
+    'Registrations are open for all technical, cultural, gaming and workshop events.',
     'INFO'
   );
 }

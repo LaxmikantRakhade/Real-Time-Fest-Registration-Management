@@ -1,380 +1,243 @@
-const socket = io();
+let events = [];
+let page = 1;
+let latestRequest = 0;
 
-// State
-let adminStats = null;
-let adminEvents = [];
-let adminRegistrations = [];
+const STATES = {
+  CONFIRMED: ['Not arrived', ''], WAITLISTED: ['Waitlisted', 'warn'], CANCELLED: ['Cancelled', 'bad']
+};
 
-// DOM Elements
-const kpiTotalRegs = document.getElementById('kpi-total-regs');
-const kpiCheckedIn = document.getElementById('kpi-checked-in');
-const kpiCheckinPct = document.getElementById('kpi-checkin-pct');
-const kpiRevenue = document.getElementById('kpi-revenue');
-const kpiTotalEvents = document.getElementById('kpi-total-events');
-const eventsTableBody = document.getElementById('events-table-body');
-const regsTableBody = document.getElementById('regs-table-body');
-const regFilterEvent = document.getElementById('reg-filter-event');
-const regSearchInput = document.getElementById('reg-search-input');
-const regFilterStatus = document.getElementById('reg-filter-status');
-const deptList = document.getElementById('dept-list');
-const categoryList = document.getElementById('category-list');
-const winnerEventSelect = document.getElementById('winner-event-select');
-const alertEventSelect = document.getElementById('alert-event-select');
+function stateTag(registration) {
+  const [label, tone] = registration.checked_in
+    ? [`Arrived ${formatTime(registration.checkin_time)}`, 'good'] : STATES[registration.status];
+  return `<span class="tag ${tone}">${label}</span>`;
+}
 
-document.addEventListener('DOMContentLoaded', () => {
-  loadDashboardData();
-  setupAdminEventListeners();
-  setupAdminSocketListeners();
+async function attempt(action) {
+  try {
+    await action();
+  } catch (error) {
+    if (error.status === 401) location.reload();
+    else toast(error.message, 'error');
+  }
+}
+
+/* Dashboard */
+
+const loadSummary = () => attempt(async () => {
+  const { data } = await api('/api/stats/summary');
+  events = data.event_stats;
+  const { kpis } = data;
+  $('#kpis').innerHTML = [
+    ['Confirmed', `${kpis.total_registrations} / ${kpis.total_capacity}`],
+    ['Waitlisted', kpis.total_waitlisted],
+    ['Arrived', `${kpis.total_checked_in} (${kpis.checkin_percentage}%)`],
+    ['Fees to collect', `₹${kpis.expected_fees.toLocaleString('en-IN')}`]
+  ].map(([label, value]) => `<div><dt class="muted small">${label}</dt><dd>${value}</dd></div>`).join('');
+
+  $('#events-body').innerHTML = events.map((event) => {
+    const percent = Math.min(100, Math.round((event.current_registrations / event.max_capacity) * 100));
+    const closed = ['CLOSED', 'COMPLETED'].includes(event.status);
+    return `<tr>
+      <td><strong>${escapeHtml(event.title)}</strong><br><span class="muted small">${escapeHtml(formatDate(event.date_time))}</span>
+        ${closed ? `<span class="tag">${event.status === 'CLOSED' ? 'Closed' : 'Completed'}</span>` : ''}</td>
+      <td style="min-width: 110px">${event.current_registrations} / ${event.max_capacity}
+        <div class="bar ${percent === 100 ? 'full' : percent >= 75 ? 'high' : ''}"><span style="width: ${percent}%"></span></div></td>
+      <td>${event.waitlist_count}</td>
+      <td>${event.checked_in_count}</td>
+      <td><button class="btn plain compact" type="button" data-edit="${escapeHtml(event.id)}" aria-label="Edit ${escapeHtml(event.title)}">Edit</button></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">No events yet. Create the first one.</td></tr>';
+
+  const list = (rows, key) => rows.map((row) => `<li><span>${escapeHtml(row[key])}</span><strong>${row.count}</strong></li>`).join('')
+    || '<li class="muted">No registrations yet</li>';
+  $('#colleges').innerHTML = list(data.college_breakdown, 'college');
+  $('#departments').innerHTML = list(data.department_breakdown, 'department');
+
+  // Keeps what is selected when the options are filled in again.
+  document.querySelectorAll('[data-events]').forEach((select) => {
+    const chosen = select.value;
+    const first = select.dataset.events ? `<option value="">${select.dataset.events}</option>` : '';
+    select.innerHTML = first + events.map((event) => `<option value="${escapeHtml(event.id)}">${escapeHtml(event.title)}</option>`).join('');
+    if ([...select.options].some((option) => option.value === chosen)) select.value = chosen;
+  });
 });
 
-function setupAdminEventListeners() {
-  // New Event Form
-  const newEventForm = document.getElementById('new-event-form');
-  if (newEventForm) newEventForm.addEventListener('submit', handleCreateEvent);
+/* Registrations */
 
-  // Broadcast Alert Form
-  const alertForm = document.getElementById('broadcast-form');
-  if (alertForm) alertForm.addEventListener('submit', handleSendBroadcast);
+const loadRegistrations = () => attempt(async () => {
+  latestRequest += 1;
+  const request = latestRequest;
+  const { search, event_id: eventId, state } = Object.fromEntries(new FormData($('#filters')));
+  const query = new URLSearchParams(state);
+  query.set('page', page);
+  if (search.trim()) query.set('search', search.trim());
+  if (eventId) query.set('event_id', eventId);
 
-  // Publish Winner Form
-  const winnerForm = document.getElementById('winner-form');
-  if (winnerForm) winnerForm.addEventListener('submit', handlePublishWinner);
-
-  // Edit Event Form
-  const editEventForm = document.getElementById('edit-event-form');
-  if (editEventForm) editEventForm.addEventListener('submit', handleUpdateEvent);
-
-  // Registration Filters
-  if (regFilterEvent) regFilterEvent.addEventListener('change', fetchRegistrations);
-  if (regFilterStatus) regFilterStatus.addEventListener('change', fetchRegistrations);
-  if (regSearchInput) {
-    let debounceTimer;
-    regSearchInput.addEventListener('input', () => {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(fetchRegistrations, 300);
-    });
-  }
-}
-
-function setupAdminSocketListeners() {
-  socket.on('new_registration_toast', () => {
-    loadDashboardData();
-    fetchRegistrations();
-  });
-
-  socket.on('participant_checked_in', (data) => {
-    loadDashboardData();
-    fetchRegistrations();
-  });
-
-  socket.on('event_capacity_updated', () => {
-    loadDashboardData();
-  });
-}
-
-async function loadDashboardData() {
-  try {
-    const res = await fetch('/api/stats/summary');
-    const data = await res.json();
-    if (data.success) {
-      adminStats = data.data;
-      renderKPIs(adminStats.kpis);
-      renderAnalytics(adminStats);
-      renderEventsList(adminStats.event_stats);
-      populateEventDropdowns(adminStats.event_stats);
-    }
-  } catch (err) {
-    console.error('Error loading dashboard stats:', err);
-  }
-}
-
-function renderKPIs(kpis) {
-  if (kpiTotalRegs) kpiTotalRegs.innerText = kpis.total_registrations;
-  if (kpiCheckedIn) kpiCheckedIn.innerText = kpis.total_checked_in;
-  if (kpiCheckinPct) kpiCheckinPct.innerText = `${kpis.checkin_percentage}%`;
-  if (kpiRevenue) kpiRevenue.innerText = `₹${kpis.total_revenue.toLocaleString()}`;
-  if (kpiTotalEvents) kpiTotalEvents.innerText = kpis.total_events;
-}
-
-function renderAnalytics(stats) {
-  // Department Breakdown
-  if (deptList) {
-    if (stats.department_breakdown.length === 0) {
-      deptList.innerHTML = `<li style="color: var(--text-muted); font-size: 0.85rem;">No registrations yet</li>`;
-    } else {
-      deptList.innerHTML = stats.department_breakdown.map(d => `
-        <li style="display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--glass-border); font-size: 0.85rem;">
-          <span>${escapeHtml(d.department)}</span>
-          <strong style="color: var(--accent-cyan);">${d.count}</strong>
-        </li>
-      `).join('');
-    }
-  }
-
-  // Category Breakdown
-  if (categoryList) {
-    categoryList.innerHTML = stats.category_breakdown.map(c => `
-      <li style="display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--glass-border); font-size: 0.85rem;">
-        <span>${escapeHtml(c.category)} (${c.events_count} events)</span>
-        <strong style="color: var(--accent-emerald);">${c.registrations_count} regs</strong>
-      </li>
-    `).join('');
-  }
-}
-
-function renderEventsList(events) {
-  adminEvents = events;
-  if (!eventsTableBody) return;
-
-  eventsTableBody.innerHTML = events.map(e => `
-    <tr>
-      <td>
-        <strong>${escapeHtml(e.title)}</strong><br>
-        <small style="color: var(--text-muted);">${e.id} • ${e.category}</small>
-      </td>
-      <td>
-        <div style="font-weight: 600;">${e.current_registrations} / ${e.max_capacity}</div>
-        <div class="capacity-bar-track" style="margin-top: 4px; height: 6px;">
-          <div class="capacity-bar-fill" style="width: ${e.occupancy_rate}%;"></div>
-        </div>
-      </td>
-      <td>
-        <span class="live-badge" style="background: rgba(6, 182, 212, 0.15); color: var(--accent-cyan); border-color: rgba(6, 182, 212, 0.3);">
-          ${e.checked_in} Checked In
-        </span>
-      </td>
-      <td>
-        <button class="btn btn-secondary" style="padding: 4px 10px; font-size: 0.8rem;" onclick="openEditEventModal('${e.id}')">✏️ Edit</button>
-      </td>
-    </tr>
-  `).join('');
-}
-
-function populateEventDropdowns(events) {
-  const options = events.map(e => `<option value="${e.id}">${escapeHtml(e.title)}</option>`).join('');
-  
-  if (regFilterEvent) {
-    regFilterEvent.innerHTML = `<option value="">All Events</option>` + options;
-  }
-  if (winnerEventSelect) {
-    winnerEventSelect.innerHTML = options;
-  }
-  if (alertEventSelect) {
-    alertEventSelect.innerHTML = `<option value="">All Events (Global)</option>` + options;
-  }
-}
-
-async function fetchRegistrations() {
-  if (!regsTableBody) return;
-  const eventId = regFilterEvent ? regFilterEvent.value : '';
-  const search = regSearchInput ? regSearchInput.value : '';
-  const checkedIn = regFilterStatus ? regFilterStatus.value : '';
-
-  let url = `/api/registrations?`;
-  if (eventId) url += `event_id=${encodeURIComponent(eventId)}&`;
-  if (search) url += `search=${encodeURIComponent(search)}&`;
-  if (checkedIn) url += `checked_in=${encodeURIComponent(checkedIn)}&`;
-
-  try {
-    const res = await fetch(url);
-    const data = await res.json();
-    if (data.success) {
-      adminRegistrations = data.data;
-      renderRegistrationsTable(data.data);
-    }
-  } catch (err) {
-    console.error('Error fetching registrations:', err);
-  }
-}
-
-function renderRegistrationsTable(regs) {
-  if (regs.length === 0) {
-    regsTableBody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding: 2rem;">No registrations matching filter.</td></tr>`;
+  const result = await api(`/api/registrations?${query}`);
+  if (request !== latestRequest) return; // A newer search is already on its way.
+  if (page > result.pages) {
+    page = result.pages;
+    loadRegistrations();
     return;
   }
+  $('#registrations-body').innerHTML = result.data.map((item) => `<tr>
+    <td class="mono small">${escapeHtml(item.id)}</td>
+    <td><strong>${escapeHtml(item.participant_name)}</strong><br><span class="muted small">${escapeHtml(item.email)}</span></td>
+    <td>${escapeHtml(item.college)}<br><span class="muted small">${escapeHtml(item.department)}, ${escapeHtml(item.year)}</span></td>
+    <td>${escapeHtml(item.event_title)}</td>
+    <td>${stateTag(item)}</td>
+    <td><button class="btn plain compact" type="button" data-details="${escapeHtml(item.id)}" aria-label="Open ${escapeHtml(item.participant_name)}">Open</button></td>
+  </tr>`).join('') || '<tr><td colspan="6" class="muted">No registrations match.</td></tr>';
+  $('#page-info').textContent = `${result.count} registrations, page ${result.page} of ${result.pages}`;
+  $('#previous-page').disabled = result.page <= 1;
+  $('#next-page').disabled = result.page >= result.pages;
+});
 
-  regsTableBody.innerHTML = regs.map(r => `
-    <tr>
-      <td><strong style="font-family: monospace; color: var(--accent-cyan);">${escapeHtml(r.id)}</strong></td>
-      <td>
-        <strong>${escapeHtml(r.participant_name)}</strong><br>
-        <small style="color: var(--text-muted);">${escapeHtml(r.email)} • ${escapeHtml(r.phone)}</small>
-      </td>
-      <td>
-        <div>${escapeHtml(r.college)}</div>
-        <small style="color: var(--text-muted);">${escapeHtml(r.department)} (${escapeHtml(r.year)})</small>
-      </td>
-      <td>${escapeHtml(r.event_title)}</td>
-      <td>
-        ${r.checked_in === 1 
-          ? `<span class="live-badge">✅ Checked In</span>` 
-          : `<span style="color: var(--text-muted); font-size: 0.8rem;">⏳ Pending</span>`}
-      </td>
-      <td>
-        <button class="btn btn-secondary" style="padding: 4px 8px; font-size: 0.75rem;" onclick="viewAdminPass('${r.id}')">View Pass</button>
-      </td>
-    </tr>
-  `).join('');
+const searchAgain = debounce(() => {
+  page = 1;
+  loadRegistrations();
+});
+
+const openDetails = (id) => attempt(async () => {
+  const { data } = await api(`/api/registrations/${encodeURIComponent(id)}`);
+  const rows = [
+    ['Pass', data.id], ['Event', data.event_title], ['Email', data.email], ['Phone', data.phone],
+    ['College', `${data.college}, ${data.department}, ${data.year}`],
+    ...(data.team_name ? [['Team', data.team_name],
+      ['Members', data.team_members.map((member) => member.name + (member.email ? ` (${member.email})` : '')).join(', ') || 'Lead only']] : []),
+    ...(data.waitlist_position ? [['Waitlist place', data.waitlist_position]] : [])
+  ];
+  $('#details-title').textContent = data.participant_name;
+  $('#details').innerHTML = `${stateTag(data)}
+    <ul class="list">${rows.map(([label, value]) => `<li><span class="muted">${label}</span><span style="text-align: right">${escapeHtml(value)}</span></li>`).join('')}</ul>
+    <div class="row" style="margin-top: 1rem">
+      ${data.status === 'CONFIRMED' && !data.checked_in ? `<button class="btn" type="button" data-action="confirm">Check in</button>` : ''}
+      ${data.checked_in ? '<button class="btn plain" type="button" data-action="undo">Undo check-in</button>' : ''}
+      ${data.status !== 'CANCELLED' && !data.checked_in ? '<button class="btn danger" type="button" data-action="cancel">Cancel registration</button>' : ''}
+    </div>`;
+  $('#details').dataset.id = data.id;
+  if (!$('#details-dialog').open) $('#details-dialog').showModal();
+});
+
+$('#details').addEventListener('click', (event) => {
+  const { action } = event.target.dataset;
+  if (!action) return;
+  const { id } = $('#details').dataset;
+  if (action === 'cancel' && !confirm('Cancel this registration? The seat goes to the next person on the waitlist.')) return;
+  attempt(async () => {
+    const result = action === 'cancel'
+      ? await api(`/api/registrations/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
+      : await api(`/api/checkin/${action}`, { body: { pass_id: id } });
+    toast(result.message);
+    refresh();
+    await openDetails(id);
+  });
+});
+
+/* Event form */
+
+function openEventForm(event) {
+  const form = $('#event-form');
+  form.reset();
+  $('.form-error', form).hidden = true;
+  $('#event-title').textContent = event ? 'Edit event' : 'Create event';
+  $('#delete-event').hidden = !event;
+  $('#status-field').hidden = !event;
+  form.elements.id.value = event?.id || '';
+  if (event) {
+    ['title', 'category', 'venue', 'date_time', 'max_capacity', 'registration_fee', 'prize_pool', 'image_url',
+      'min_team_size', 'max_team_size', 'description'].forEach((name) => { form.elements[name].value = event[name]; });
+    form.elements.status.value = event.status === 'FULL' ? 'OPEN' : event.status;
+    form.elements.is_team_event.checked = Boolean(event.is_team_event);
+  }
+  $('#team-size').hidden = !form.elements.is_team_event.checked;
+  $('#event-dialog').showModal();
 }
 
-// Create Event
-async function handleCreateEvent(e) {
-  e.preventDefault();
-  const payload = {
-    title: document.getElementById('evt-title').value,
-    category: document.getElementById('evt-category').value,
-    venue: document.getElementById('evt-venue').value,
-    date_time: document.getElementById('evt-time').value,
-    max_capacity: document.getElementById('evt-capacity').value,
-    is_team_event: document.getElementById('evt-team').checked,
-    min_team_size: document.getElementById('evt-min-team').value,
-    max_team_size: document.getElementById('evt-max-team').value,
-    registration_fee: document.getElementById('evt-fee').value,
-    prize_pool: document.getElementById('evt-prize').value,
-    description: document.getElementById('evt-desc').value,
-    image_url: document.getElementById('evt-image').value
-  };
+onSubmit($('#event-form'), async ({ id, ...values }) => {
+  const body = { ...values, is_team_event: values.is_team_event === 'on' };
+  if (!id) delete body.status;
+  const result = await api(id ? `/api/events/${encodeURIComponent(id)}` : '/api/events', { method: id ? 'PUT' : 'POST', body });
+  $('#event-dialog').close();
+  toast(result.promoted ? `${result.message}. ${result.promoted} moved up from the waitlist.` : result.message);
+  refresh();
+});
 
-  try {
-    const res = await fetch('/api/events', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+$('#event-form').elements.is_team_event.addEventListener('change', (event) => {
+  $('#team-size').hidden = !event.target.checked;
+});
+
+$('#delete-event').addEventListener('click', () => attempt(async () => {
+  const event = events.find((item) => item.id === $('#event-form').elements.id.value);
+  const total = event.current_registrations + event.waitlist_count;
+  const warning = total ? ` This also deletes ${total} registrations and cannot be undone.` : '';
+  if (!confirm(`Delete "${event.title}"?${warning}`)) return;
+  await api(`/api/events/${encodeURIComponent(event.id)}${total ? '?force=true' : ''}`, { method: 'DELETE' });
+  $('#event-dialog').close();
+  toast('Event deleted');
+  refresh();
+}));
+
+/* Announcements and results */
+
+const loadAnnouncements = () => attempt(async () => {
+  const { data } = await api('/api/announcements');
+  $('#announcement-list').innerHTML = data.slice(0, 5).map((item) => `<li><span>${escapeHtml(item.title)}</span>
+    <button class="btn plain compact" type="button" data-remove="/api/announcements/${escapeHtml(item.id)}" aria-label="Delete ${escapeHtml(item.title)}">Delete</button></li>`).join('');
+});
+
+const loadWinners = () => attempt(async () => {
+  const { data } = await api('/api/announcements/winners');
+  $('#winner-list').innerHTML = data.map((winner) => `<li>
+    <span>${escapeHtml(winner.event_title)}: place ${winner.position}, <strong>${escapeHtml(winner.winner_name)}</strong></span>
+    <button class="btn plain compact" type="button" data-remove="/api/announcements/winners/${escapeHtml(winner.id)}" aria-label="Remove ${escapeHtml(winner.winner_name)}">Remove</button></li>`).join('');
+});
+
+onSubmit($('#announcement-form'), async (values, form) => {
+  await api('/api/announcements', { body: { ...values, type: 'ALERT' } });
+  form.reset();
+  toast('Announcement sent');
+  loadAnnouncements();
+});
+onSubmit($('#winner-form'), async (values, form) => {
+  await api('/api/announcements/winners', { body: values });
+  ['winner_name', 'college', 'prize_title'].forEach((name) => { form.elements[name].value = ''; });
+  toast('Result published');
+  loadWinners();
+});
+
+/* Start */
+
+const refresh = debounce(() => {
+  loadSummary();
+  loadRegistrations();
+}, 300);
+
+document.addEventListener('click', (event) => {
+  const { edit, details, remove } = event.target.dataset;
+  if (edit) openEventForm(events.find((item) => item.id === edit));
+  if (details) openDetails(details);
+  if (remove) {
+    attempt(async () => {
+      const result = await api(remove, { method: 'DELETE' });
+      toast(result.message);
+      loadAnnouncements();
+      loadWinners();
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.message || 'Error creating event');
-
-    alert('🎉 Event Created & Broadcasted!');
-    document.getElementById('new-event-form').reset();
-    closeModal('new-event-modal');
-    loadDashboardData();
-  } catch (err) {
-    alert(err.message);
   }
-}
+});
+$('#new-event').addEventListener('click', () => openEventForm());
+$('#filters').addEventListener('submit', (event) => event.preventDefault());
+$('#filters').addEventListener('input', searchAgain);
+$('#previous-page').addEventListener('click', () => { page -= 1; loadRegistrations(); });
+$('#next-page').addEventListener('click', () => { page += 1; loadRegistrations(); });
 
-// Edit Event Modal
-window.openEditEventModal = async function(eventId) {
-  try {
-    const res = await fetch(`/api/events/${eventId}`);
-    const data = await res.json();
-    if (!data.success) return;
-    const evt = data.data;
-
-    document.getElementById('edit-evt-id').value = evt.id;
-    document.getElementById('edit-evt-title').value = evt.title;
-    document.getElementById('edit-evt-capacity').value = evt.max_capacity;
-    document.getElementById('edit-evt-venue').value = evt.venue;
-    document.getElementById('edit-evt-time').value = evt.date_time;
-    document.getElementById('edit-evt-status').value = evt.status;
-    document.getElementById('edit-evt-prize').value = evt.prize_pool || '';
-
-    openModal('edit-event-modal');
-  } catch (err) {
-    console.error(err);
-  }
-};
-
-async function handleUpdateEvent(e) {
-  e.preventDefault();
-  const id = document.getElementById('edit-evt-id').value;
-  const payload = {
-    title: document.getElementById('edit-evt-title').value,
-    max_capacity: document.getElementById('edit-evt-capacity').value,
-    venue: document.getElementById('edit-evt-venue').value,
-    date_time: document.getElementById('edit-evt-time').value,
-    status: document.getElementById('edit-evt-status').value,
-    prize_pool: document.getElementById('edit-evt-prize').value
-  };
-
-  try {
-    const res = await fetch(`/api/events/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.message || 'Error updating event');
-
-    alert('Event Updated!');
-    closeModal('edit-event-modal');
-    loadDashboardData();
-  } catch (err) {
-    alert(err.message);
-  }
-}
-
-// Broadcast Announcement
-async function handleSendBroadcast(e) {
-  e.preventDefault();
-  const title = document.getElementById('alert-title').value.trim();
-  const message = document.getElementById('alert-message').value.trim();
-  const event_id = alertEventSelect ? alertEventSelect.value : null;
-
-  try {
-    const res = await fetch('/api/announcements', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title, message, event_id, type: 'ALERT' })
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.message);
-
-    alert('📢 Broadcast Alert Sent to all connected participant screens!');
-    document.getElementById('broadcast-form').reset();
-  } catch (err) {
-    alert(err.message);
-  }
-}
-
-// Publish Winner
-async function handlePublishWinner(e) {
-  e.preventDefault();
-  const payload = {
-    event_id: document.getElementById('winner-event-select').value,
-    position: document.getElementById('winner-position').value,
-    winner_name: document.getElementById('winner-name').value.trim(),
-    college: document.getElementById('winner-college').value.trim(),
-    prize_title: document.getElementById('winner-prize').value.trim()
-  };
-
-  try {
-    const res = await fetch('/api/announcements/winners', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.message);
-
-    alert('🏆 Winner Results Published & Broadcasted Live!');
-    document.getElementById('winner-form').reset();
-  } catch (err) {
-    alert(err.message);
-  }
-}
-
-window.viewAdminPass = function(regId) {
-  window.open(`/?pass=${regId}`, '_blank');
-};
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return String(str).replace(/[&<>"']/g, m => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  })[m]);
-}
-
-window.openModal = function(id) {
-  const m = document.getElementById(id);
-  if (m) m.classList.add('active');
-};
-
-window.closeModal = function(id) {
-  const m = document.getElementById(id);
-  if (m) m.classList.remove('active');
-};
+startStaffPage(['admin'], () => {
+  const socket = io();
+  socket.on('connect', () => {
+    refresh();
+    loadAnnouncements();
+    loadWinners();
+  });
+  ['registrations_changed', 'participant_checked_in', 'events_changed'].forEach((name) => socket.on(name, refresh));
+});

@@ -1,503 +1,388 @@
-// Connect Socket.IO
 const socket = io();
+const CATEGORIES = ['All', 'Technical', 'Cultural', 'Gaming', 'Workshop', 'Literary'];
+const STORAGE_KEY = 'pulse-passes';
 
-// State
-let allEvents = [];
-let activeCategory = 'All';
-let currentSelectedEvent = null;
+let events = [];
+let category = 'All';
+let selectedEvent = null;
+let currentPass = null;
 
-// DOM Elements
-const eventsContainer = document.getElementById('events-container');
-const categoryChips = document.getElementById('category-chips');
-const searchInput = document.getElementById('search-input');
-const liveUsersCount = document.getElementById('live-users-count');
-const broadcastBanner = document.getElementById('broadcast-banner');
-const broadcastMessage = document.getElementById('broadcast-message');
-const totalEventsCount = document.getElementById('total-events-count');
-const totalSeatsLeft = document.getElementById('total-seats-left');
-const toastContainer = document.getElementById('toast-container');
+/* Events */
 
-// Registration Modal Elements
-const regModal = document.getElementById('reg-modal');
-const regForm = document.getElementById('reg-form');
-const regModalTitle = document.getElementById('reg-modal-title');
-const regModalSubtitle = document.getElementById('reg-modal-subtitle');
-const teamFieldsContainer = document.getElementById('team-fields-container');
+async function loadEvents() {
+  try {
+    events = (await api('/api/events')).data;
+    renderEvents();
+  } catch (error) {
+    if (!events.length) $('#event-list').innerHTML = `<p class="empty">${escapeHtml(error.message)}</p>`;
+  }
+}
 
-// Pass Modal Elements
-const passModal = document.getElementById('pass-modal');
-const ticketContent = document.getElementById('ticket-content');
+const isClosed = (event) => event.has_started || ['CLOSED', 'COMPLETED'].includes(event.status);
 
-// Lookup Pass Modal Elements
-const lookupModal = document.getElementById('lookup-modal');
+function renderFacts() {
+  const open = events.filter((event) => !isClosed(event));
+  const prizes = events.reduce((sum, event) => {
+    const amount = /₹\s*([\d,]+)/.exec(event.prize_pool || '');
+    return sum + (amount ? Number(amount[1].replace(/,/g, '')) : 0);
+  }, 0);
+  $('#fact-events').textContent = events.length;
+  $('#fact-seats').textContent = open.reduce((sum, event) => sum + event.remaining_seats, 0);
+  $('#fact-prizes').textContent = `₹${prizes.toLocaleString('en-IN')}`;
+}
 
-// Winners & Schedule Container
-const winnersContainer = document.getElementById('winners-container');
+function eventCard(event) {
+  const percent = Math.min(100, Math.round((event.current_registrations / event.max_capacity) * 100));
+  const isFull = event.remaining_seats === 0;
+  const closed = isClosed(event);
+  const unit = event.is_team_event ? 'team spots' : 'seats';
+  let seats = `${event.remaining_seats} of ${event.max_capacity} ${unit} left`;
+  if (closed) seats = 'Registration closed';
+  else if (isFull) seats = `Full, ${event.waitlist_count} on the waitlist`;
+  let team = 'Solo';
+  if (event.is_team_event) {
+    team = event.min_team_size === event.max_team_size
+      ? `Teams of ${event.max_team_size}` : `Teams of ${event.min_team_size} to ${event.max_team_size}`;
+  }
 
-// Initialize
-document.addEventListener('DOMContentLoaded', () => {
-  fetchEvents();
-  fetchAnnouncements();
-  fetchWinners();
-  setupEventListeners();
-  setupSocketListeners();
+  return `
+    <article class="event">
+      <div class="event-image">${event.image_url ? `<img src="${escapeHtml(event.image_url)}" alt="" loading="lazy">` : ''}</div>
+      <div class="event-body">
+        <div class="row between">
+          <span class="tag">${escapeHtml(event.category)}</span>
+          <strong>${event.registration_fee ? `₹${event.registration_fee}` : 'Free'}</strong>
+        </div>
+        <h3>${escapeHtml(event.title)}</h3>
+        <div class="event-meta">
+          <strong>${escapeHtml(formatDate(event.date_time))}</strong>
+          <span>${escapeHtml(event.venue)}</span>
+          <span>${team}${event.prize_pool ? `, prize ${escapeHtml(event.prize_pool)}` : ''}</span>
+        </div>
+        <p class="muted small">${escapeHtml(event.description)}</p>
+        <div class="event-foot">
+          <div>
+            <div class="bar ${isFull ? 'full' : percent >= 75 ? 'high' : ''}"><span style="width: ${percent}%"></span></div>
+            <p class="small" style="margin-top: 0.35rem">${seats}</p>
+          </div>
+          <button class="btn ${isFull ? 'plain' : ''}" data-register="${escapeHtml(event.id)}" ${closed ? 'disabled' : ''}
+            aria-label="${isFull ? 'Join the waitlist for' : 'Register for'} ${escapeHtml(event.title)}">
+            ${closed ? 'Closed' : isFull ? 'Join waitlist' : 'Register'}
+          </button>
+        </div>
+      </div>
+    </article>`;
+}
+
+function renderEvents() {
+  renderFacts();
+  $('#categories').innerHTML = CATEGORIES
+    .filter((name) => name === 'All' || events.some((event) => event.category === name))
+    .map((name) => `<button class="chip" type="button" data-category="${name}" aria-pressed="${name === category}">${name}</button>`)
+    .join('');
+
+  const query = $('#search').value.trim().toLowerCase();
+  const shown = events.filter((event) => (category === 'All' || event.category === category)
+    && [event.title, event.description, event.venue].join(' ').toLowerCase().includes(query));
+  $('#event-list').innerHTML = shown.map(eventCard).join('')
+    || '<p class="empty">No events match. Try another search or category.</p>';
+}
+
+// Keeps keyboard focus on the same button when the list is drawn again.
+function refreshEvents() {
+  const { register, category: chip } = document.activeElement?.dataset || {};
+  renderEvents();
+  if (register) $(`[data-register="${register}"]`)?.focus();
+  if (chip) $(`[data-category="${chip}"]`)?.focus();
+}
+
+$('#categories').addEventListener('click', (event) => {
+  if (!event.target.dataset.category) return;
+  category = event.target.dataset.category;
+  refreshEvents();
+});
+$('#search').addEventListener('input', renderEvents);
+$('#event-list').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-register]');
+  if (button) openRegistration(button.dataset.register);
+});
+$('#event-list').addEventListener('error', (event) => {
+  if (event.target.tagName === 'IMG') event.target.remove();
+}, true);
+
+/* Registration */
+
+function openRegistration(id) {
+  selectedEvent = events.find((event) => event.id === id);
+  const { title, venue, date_time: dateTime, registration_fee: fee, min_team_size: min, max_team_size: max } = selectedEvent;
+  $('#register-title').textContent = title;
+  $('#register-info').textContent = `${formatDate(dateTime)}, ${venue}.${fee ? ` Pay ₹${fee} at the venue.` : ''}`;
+  $('#team-fields').innerHTML = selectedEvent.is_team_event ? `
+    <label>Team name<input name="team_name" required maxlength="120"></label>
+    <p class="muted small">You are the team lead. Add ${min > 1 ? `at least ${min - 1}` : 'up to'} ${min > 1 && max > min ? `and up to ${max - 1}` : min > 1 ? '' : max - 1} more.</p>
+    ${Array.from({ length: max - 1 }, (_, index) => {
+    const required = index + 2 <= min;
+    return `<div class="fields" data-member>
+        <label>Member ${index + 2} name${required ? '' : ' (optional)'}<input data-name maxlength="120" ${required ? 'required' : ''}></label>
+        <label>Member ${index + 2} email (optional)<input data-email type="email" maxlength="254"></label>
+      </div>`;
+  }).join('')}` : '';
+  $('#register-form .form-error').hidden = true;
+  setWaitlist(selectedEvent.remaining_seats === 0);
+  $('#register-dialog').showModal();
+}
+
+function setWaitlist(isWaitlist) {
+  $('#register-submit').textContent = isWaitlist ? 'Join the waitlist' : 'Get my pass';
+  $('#register-submit').dataset.waitlist = isWaitlist ? 'yes' : '';
+}
+
+onSubmit($('#register-form'), async (values, form) => {
+  const members = [...form.querySelectorAll('[data-member]')].map((row) => ({
+    name: $('[data-name]', row).value.trim(),
+    email: $('[data-email]', row).value.trim()
+  })).filter((member) => member.name || member.email);
+
+  try {
+    const { data } = await api('/api/registrations', {
+      body: {
+        ...values,
+        event_id: selectedEvent.id,
+        team_members: members,
+        join_waitlist: $('#register-submit').dataset.waitlist === 'yes'
+      }
+    });
+    savePass(data);
+    form.reset();
+    $('#register-dialog').close();
+    showPass(data);
+  } catch (error) {
+    if (error.result?.event_full) setWaitlist(true);
+    throw error;
+  }
 });
 
-function setupEventListeners() {
-  // Search input
-  if (searchInput) {
-    searchInput.addEventListener('input', (e) => {
-      renderEvents(e.target.value);
-    });
-  }
+/* Passes. Their ID and email stay in this browser so people can open them again. */
 
-  // Category filter
-  if (categoryChips) {
-    categoryChips.addEventListener('click', (e) => {
-      if (e.target.classList.contains('chip-btn')) {
-        document.querySelectorAll('.chip-btn').forEach(btn => btn.classList.remove('active'));
-        e.target.classList.add('active');
-        activeCategory = e.target.dataset.category;
-        renderEvents(searchInput ? searchInput.value : '');
-      }
-    });
-  }
-
-  // Registration Form Submit
-  if (regForm) {
-    regForm.addEventListener('submit', handleRegistrationSubmit);
-  }
-
-  // Pass Lookup Form Submit
-  const lookupForm = document.getElementById('lookup-form');
-  if (lookupForm) {
-    lookupForm.addEventListener('submit', handlePassLookup);
-  }
-}
-
-// Socket.io Real-time Handlers
-function setupSocketListeners() {
-  socket.on('active_users_count', (count) => {
-    if (liveUsersCount) liveUsersCount.innerText = count;
-  });
-
-  socket.on('event_capacity_updated', (data) => {
-    // Update event in local state
-    const evt = allEvents.find(e => e.id === data.event_id);
-    if (evt) {
-      evt.current_registrations = data.current_registrations;
-      evt.remaining_seats = data.remaining_seats;
-      evt.status = data.status;
-      renderEvents(searchInput ? searchInput.value : '');
-      updateHeroStats();
-    }
-  });
-
-  socket.on('new_registration_toast', (data) => {
-    showToast(`⚡ <strong>${escapeHtml(data.participant_name)}</strong> just registered for <em>${escapeHtml(data.event_title)}</em>!`, 'success');
-  });
-
-  socket.on('new_broadcast_alert', (data) => {
-    if (broadcastBanner && broadcastMessage) {
-      broadcastBanner.style.display = 'flex';
-      broadcastMessage.innerText = `${data.title}: ${data.message}`;
-    }
-    showToast(`📢 <strong>${escapeHtml(data.title)}</strong>: ${escapeHtml(data.message)}`, 'broadcast');
-  });
-
-  socket.on('winner_published', (winner) => {
-    showToast(`🏆 <strong>Winner Announced!</strong> ${escapeHtml(winner.winner_name)} won Position #${winner.position} in ${escapeHtml(winner.event_title)}!`, 'broadcast');
-    fetchWinners();
-  });
-}
-
-// Fetch Events
-async function fetchEvents() {
+function savedPasses() {
   try {
-    const res = await fetch('/api/events');
-    const data = await res.json();
-    if (data.success) {
-      allEvents = data.data;
-      renderEvents();
-      updateHeroStats();
-    }
+    return JSON.parse(localStorage.getItem(STORAGE_KEY)) || [];
+  } catch {
+    return [];
+  }
+}
+
+function storePasses(passes) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(passes));
+  } catch { /* private browsing: the pass still shows, it is just not remembered */ }
+}
+
+function savePass(pass) {
+  storePasses([
+    { id: pass.id, email: pass.email, title: pass.event_title },
+    ...savedPasses().filter((saved) => saved.id !== pass.id)
+  ]);
+}
+
+const forgetPass = (id) => storePasses(savedPasses().filter((saved) => saved.id !== id));
+
+function passMessage(pass) {
+  if (pass.status === 'WAITLISTED') {
+    return `You are number ${pass.waitlist_position} on the waitlist. If a seat opens up it becomes yours, and your QR code appears here.`;
+  }
+  if (pass.status === 'CANCELLED') return 'This registration was cancelled.';
+  return '';
+}
+
+function showPass(pass) {
+  currentPass = pass;
+  const message = passMessage(pass);
+  const details = [
+    ['Name', pass.participant_name], ['College', pass.college],
+    ['When', formatDate(pass.date_time)], ['Where', pass.venue],
+    ...(pass.team_name ? [['Team', pass.team_name], ['Members', [pass.participant_name, ...pass.team_members.map((member) => member.name)].join(', ')]] : []),
+    ...(pass.registration_fee ? [['Pay at the venue', `₹${pass.registration_fee}`]] : [])
+  ];
+  $('#pass-title').textContent = pass.status === 'WAITLISTED' ? 'You are on the waitlist' : 'Your pass';
+  $('#pass').innerHTML = `
+    <div class="ticket">
+      <div class="ticket-top"><h3>${escapeHtml(pass.event_title)}</h3></div>
+      <div class="ticket-qr">
+        ${message ? `<p>${escapeHtml(message)}</p>` : `<img src="${escapeHtml(pass.qr_code_data)}" alt="QR code for ${escapeHtml(pass.id)}">`}
+        <span class="mono">${escapeHtml(pass.id)}</span>
+      </div>
+      <dl>${details.map(([label, value]) => `<div><dt>${label}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl>
+    </div>
+    ${pass.checked_in ? '<p class="small" style="margin-top: 0.75rem">This pass was used at the gate.</p>' : ''}`;
+  const confirmed = pass.status === 'CONFIRMED';
+  $('#pass-download').hidden = !confirmed;
+  $('#pass-calendar').hidden = !confirmed;
+  $('#pass-print').hidden = !confirmed;
+  $('#pass-cancel').hidden = pass.status === 'CANCELLED' || Boolean(pass.checked_in);
+  if (!$('#pass-dialog').open) $('#pass-dialog').showModal();
+}
+
+async function findPass(passId, email) {
+  const { data } = await api('/api/registrations/lookup', { body: { pass_id: passId, email } });
+  if (data.status !== 'CANCELLED') savePass(data);
+  $('#find-dialog').close();
+  showPass(data);
+}
+
+$('#open-find').addEventListener('click', () => {
+  const passes = savedPasses();
+  $('#saved-passes').innerHTML = passes.length ? `<ul class="list" style="margin-bottom: 1.5rem">${passes.map((pass, index) => `
+    <li><span>${escapeHtml(pass.title)}<br><span class="mono small muted">${escapeHtml(pass.id)}</span></span>
+    <button class="btn plain compact" type="button" data-saved="${index}">Open</button></li>`).join('')}</ul>` : '';
+  $('#find-form .form-error').hidden = true;
+  $('#find-dialog').showModal();
+});
+$('#saved-passes').addEventListener('click', async (event) => {
+  const pass = savedPasses()[event.target.dataset.saved];
+  if (!pass) return;
+  try {
+    await findPass(pass.id, pass.email);
   } catch (error) {
-    console.error('Error fetching events:', error);
+    toast(error.message, 'error');
   }
+});
+onSubmit($('#find-form'), async (values, form) => {
+  await findPass(values.pass_id, values.email);
+  form.reset();
+});
+
+$('#pass-cancel').addEventListener('click', async () => {
+  if (!confirm(`Cancel your registration for "${currentPass.event_title}"? Your place goes to the next person.`)) return;
+  try {
+    await api('/api/registrations/cancel', { body: { pass_id: currentPass.id, email: currentPass.email } });
+    forgetPass(currentPass.id);
+    $('#pass-dialog').close();
+    toast('Registration cancelled');
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+});
+$('#pass-print').addEventListener('click', () => window.print());
+
+function download(url, name) {
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
 }
 
-// Render Events Grid
-function renderEvents(filterQuery = '') {
-  if (!eventsContainer) return;
-  
-  const query = filterQuery.toLowerCase().trim();
-  const filtered = allEvents.filter(evt => {
-    const matchCategory = activeCategory === 'All' || evt.category === activeCategory;
-    const matchSearch = !query || 
-      evt.title.toLowerCase().includes(query) || 
-      evt.description.toLowerCase().includes(query) || 
-      evt.venue.toLowerCase().includes(query);
-    return matchCategory && matchSearch;
+function drawText(context, text, x, y, maxWidth) {
+  let shown = String(text);
+  while (shown.length > 1 && context.measureText(shown).width > maxWidth) shown = `${shown.slice(0, -2)}…`;
+  context.fillText(shown, x, y);
+}
+
+$('#pass-download').addEventListener('click', async () => {
+  const qr = new Image();
+  qr.src = currentPass.qr_code_data;
+  await qr.decode();
+  const canvas = document.createElement('canvas');
+  canvas.width = 720;
+  canvas.height = 1000;
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, 720, 1000);
+  context.fillStyle = '#c8321a';
+  context.fillRect(0, 0, 720, 150);
+  context.fillStyle = '#ffffff';
+  context.font = '800 38px "Bricolage Grotesque", sans-serif';
+  drawText(context, currentPass.event_title, 40, 90, 640);
+  context.imageSmoothingEnabled = false;
+  context.drawImage(qr, 150, 180, 420, 420);
+  context.fillStyle = '#1b201c';
+  context.textAlign = 'center';
+  context.font = '600 28px monospace';
+  context.fillText(currentPass.id, 360, 640);
+  context.textAlign = 'left';
+  [['Name', currentPass.participant_name], ['When', formatDate(currentPass.date_time)], ['Where', currentPass.venue],
+    currentPass.team_name ? ['Team', currentPass.team_name] : ['College', currentPass.college]
+  ].forEach(([label, value], index) => {
+    const y = 720 + index * 68;
+    context.fillStyle = '#5a635c';
+    context.font = '24px "Instrument Sans", sans-serif';
+    context.fillText(label, 40, y);
+    context.fillStyle = '#1b201c';
+    context.font = '600 28px "Instrument Sans", sans-serif';
+    drawText(context, value, 180, y, 500);
   });
+  download(canvas.toDataURL('image/png'), `${currentPass.id}.png`);
+});
 
-  if (filtered.length === 0) {
-    eventsContainer.innerHTML = `
-      <div style="grid-column: 1/-1; text-align: center; padding: 4rem; color: var(--text-muted);">
-        <p style="font-size: 1.25rem;">No events found matching your criteria.</p>
-      </div>
-    `;
-    return;
-  }
+$('#pass-calendar').addEventListener('click', () => {
+  const stamp = (date) => date.toISOString().replace(/[-:]|\.\d{3}/g, '');
+  const safe = (text) => String(text).replace(/[\\;,]/g, '\\$&').replace(/\n/g, '\\n');
+  const start = toDate(currentPass.date_time);
+  const lines = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//PULSE//Fest//EN', 'BEGIN:VEVENT',
+    `UID:${currentPass.id}@pulse`, `DTSTAMP:${stamp(new Date())}`, `DTSTART:${stamp(start)}`, 'DURATION:PT2H',
+    `SUMMARY:${safe(currentPass.event_title)}`, `LOCATION:${safe(currentPass.venue)}`,
+    `DESCRIPTION:Pass ${currentPass.id}`, 'END:VEVENT', 'END:VCALENDAR'
+  ];
+  const url = URL.createObjectURL(new Blob([lines.join('\r\n')], { type: 'text/calendar' }));
+  download(url, `${currentPass.id}.ics`);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 
-  eventsContainer.innerHTML = filtered.map(evt => {
-    const occupancyPercent = Math.min(100, Math.round((evt.current_registrations / evt.max_capacity) * 100));
-    const isFull = evt.current_registrations >= evt.max_capacity || evt.status === 'FULL';
-    const isClosed = evt.status === 'CLOSED';
-    
-    let barClass = '';
-    if (occupancyPercent >= 90) barClass = 'full';
-    else if (occupancyPercent >= 70) barClass = 'warning';
+/* Announcements and results */
 
-    return `
-      <div class="event-card glass" id="card-${evt.id}">
-        <div class="event-img-wrap">
-          <img src="${evt.image_url || 'https://images.unsplash.com/photo-1511578314322-379afb476865?w=800'}" alt="${escapeHtml(evt.title)}" class="event-img" loading="lazy">
-          <span class="event-category-badge">${escapeHtml(evt.category)}</span>
-          <span class="event-fee-badge">${evt.registration_fee > 0 ? '₹' + evt.registration_fee : 'FREE'}</span>
-        </div>
-        <div class="event-body">
-          <h3 class="event-title">${escapeHtml(evt.title)}</h3>
-          <p class="event-desc">${escapeHtml(evt.description)}</p>
-          
-          <div class="event-meta">
-            <div class="meta-item">
-              <span>📍</span> <span>${escapeHtml(evt.venue)}</span>
-            </div>
-            <div class="meta-item">
-              <span>⏰</span> <span>${escapeHtml(evt.date_time)}</span>
-            </div>
-            <div class="meta-item">
-              <span>👥</span> <span>${evt.is_team_event ? `Team (${evt.min_team_size}-${evt.max_team_size} members)` : 'Solo Participation'}</span>
-            </div>
-          </div>
-
-          <div class="capacity-box">
-            <div class="capacity-header">
-              <span style="color: ${isFull ? 'var(--accent-rose)' : 'var(--text-secondary)'}">
-                ${isFull ? '🔴 Housefull / Sold Out' : `🟢 ${evt.remaining_seats} slots left`}
-              </span>
-              <span style="color: var(--text-muted);">${evt.current_registrations} / ${evt.max_capacity}</span>
-            </div>
-            <div class="capacity-bar-track">
-              <div class="capacity-bar-fill ${barClass}" style="width: ${occupancyPercent}%;"></div>
-            </div>
-          </div>
-
-          <div class="card-footer">
-            <div class="prize-info">🏆 ${escapeHtml(evt.prize_pool || 'Exciting Prizes')}</div>
-            <button 
-              class="btn btn-primary" 
-              onclick="openRegistrationModal('${evt.id}')"
-              ${(isFull || isClosed) ? 'disabled' : ''}>
-              ${isFull ? 'Closed' : 'Register Now'}
-            </button>
-          </div>
-        </div>
-      </div>
-    `;
-  }).join('');
+function showNotice(announcement) {
+  $('#notice').hidden = !announcement;
+  if (!announcement) return;
+  $('#notice-title').textContent = announcement.title;
+  $('#notice-text').textContent = announcement.message;
 }
 
-function updateHeroStats() {
-  if (totalEventsCount) totalEventsCount.innerText = allEvents.length;
-  if (totalSeatsLeft) {
-    const totalRemaining = allEvents.reduce((acc, evt) => acc + (evt.max_capacity - evt.current_registrations), 0);
-    totalSeatsLeft.innerText = Math.max(0, totalRemaining);
-  }
+async function loadNotice() {
+  const { data } = await api('/api/announcements').catch(() => ({ data: [] }));
+  showNotice(data[0]);
 }
 
-// Open Registration Modal
-window.openRegistrationModal = function(eventId) {
-  const event = allEvents.find(e => e.id === eventId);
+async function loadResults() {
+  const { data } = await api('/api/announcements/winners').catch(() => ({ data: [] }));
+  const byEvent = Map.groupBy ? Map.groupBy(data, (winner) => winner.event_title) : data.reduce((map, winner) => (
+    map.set(winner.event_title, [...(map.get(winner.event_title) || []), winner])), new Map());
+  $('#result-list').innerHTML = [...byEvent].map(([title, winners]) => `
+    <article class="panel"><h3>${escapeHtml(title)}</h3><ol>${winners.map((winner) => `
+      <li><span class="place">${winner.position}</span><span><strong>${escapeHtml(winner.winner_name)}</strong><br>
+      <span class="muted small">${escapeHtml(winner.college)}${winner.prize_title ? `, ${escapeHtml(winner.prize_title)}` : ''}</span></span></li>`).join('')}
+    </ol></article>`).join('') || '<p class="empty">Results appear here as soon as the judges publish them.</p>';
+}
+
+$('#notice-close').addEventListener('click', () => showNotice(null));
+
+/* Live updates */
+
+function loadAll() {
+  loadEvents();
+  loadNotice();
+  loadResults();
+}
+
+// Also runs after a lost connection, to catch up on what was missed.
+socket.on('connect', loadAll);
+socket.on('active_users_count', (count) => { $('#fact-online').textContent = count; });
+socket.on('events_changed', debounce(loadEvents));
+socket.on('event_capacity_updated', ({ event_id: id, ...changes }) => {
+  const event = events.find((item) => item.id === id);
   if (!event) return;
-  currentSelectedEvent = event;
-
-  regModalTitle.innerText = `Register for ${event.title}`;
-  regModalSubtitle.innerText = `${event.category} Event • ${event.venue} • ${event.is_team_event ? `Team of ${event.min_team_size}-${event.max_team_size}` : 'Solo'}`;
-  document.getElementById('form-event-id').value = event.id;
-
-  // Render dynamic team fields if team event
-  if (event.is_team_event && teamFieldsContainer) {
-    teamFieldsContainer.style.display = 'block';
-    renderTeamMemberInputs(event.min_team_size, event.max_team_size);
-  } else if (teamFieldsContainer) {
-    teamFieldsContainer.style.display = 'none';
-    teamFieldsContainer.innerHTML = '';
-  }
-
-  regModal.classList.add('active');
-};
-
-function renderTeamMemberInputs(minSize, maxSize) {
-  // Leader is member 1, so additional member inputs are 2 to maxSize
-  const extraMembersNeeded = maxSize - 1;
-  let html = `
-    <div class="form-group">
-      <label class="form-label">Team Name *</label>
-      <input type="text" id="form-team-name" class="form-control" placeholder="e.g. CyberKnights" required>
-    </div>
-    <div style="margin-top: 1rem; border-top: 1px dashed var(--glass-border); padding-top: 1rem;">
-      <h4 style="font-size: 0.95rem; margin-bottom: 0.75rem; color: var(--accent-cyan);">Teammates Details (Optional / As per team size)</h4>
-  `;
-
-  for (let i = 2; i <= maxSize; i++) {
-    const isRequired = i <= minSize;
-    html += `
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-bottom: 0.75rem;">
-        <div>
-          <input type="text" class="form-control team-member-name" placeholder="Member ${i} Name ${isRequired ? '*' : ''}" ${isRequired ? 'required' : ''}>
-        </div>
-        <div>
-          <input type="email" class="form-control team-member-email" placeholder="Member ${i} Email">
-        </div>
-      </div>
-    `;
-  }
-
-  html += `</div>`;
-  teamFieldsContainer.innerHTML = html;
-}
-
-// Submit Registration
-async function handleRegistrationSubmit(e) {
-  e.preventDefault();
-  const submitBtn = document.getElementById('reg-submit-btn');
-  submitBtn.disabled = true;
-  submitBtn.innerText = 'Generating E-Pass...';
-
-  try {
-    const eventId = document.getElementById('form-event-id').value;
-    const participantName = document.getElementById('form-name').value.trim();
-    const email = document.getElementById('form-email').value.trim();
-    const phone = document.getElementById('form-phone').value.trim();
-    const college = document.getElementById('form-college').value.trim();
-    const department = document.getElementById('form-dept').value.trim();
-    const year = document.getElementById('form-year').value;
-
-    let teamName = null;
-    let teamMembers = [];
-
-    if (currentSelectedEvent && currentSelectedEvent.is_team_event) {
-      teamName = document.getElementById('form-team-name') ? document.getElementById('form-team-name').value.trim() : null;
-      const nameInputs = document.querySelectorAll('.team-member-name');
-      const emailInputs = document.querySelectorAll('.team-member-email');
-      
-      nameInputs.forEach((inp, idx) => {
-        if (inp.value.trim()) {
-          teamMembers.push({
-            name: inp.value.trim(),
-            email: emailInputs[idx] ? emailInputs[idx].value.trim() : ''
-          });
-        }
-      });
-    }
-
-    const payload = {
-      event_id: eventId,
-      participant_name: participantName,
-      email: email,
-      phone: phone,
-      college: college,
-      department: department,
-      year: year,
-      team_name: teamName,
-      team_members: teamMembers
-    };
-
-    const res = await fetch('/api/registrations', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-
-    const data = await res.json();
-
-    if (!res.ok) {
-      throw new Error(data.message || 'Registration failed');
-    }
-
-    // Success! Close reg modal and show E-Pass
-    closeModal('reg-modal');
-    regForm.reset();
-    showPassModal(data.data);
-
-  } catch (error) {
-    alert(error.message);
-  } finally {
-    submitBtn.disabled = false;
-    submitBtn.innerText = 'Confirm & Generate E-Pass';
-  }
-}
-
-// Display E-Pass Ticket Badge
-function showPassModal(regData) {
-  if (!passModal || !ticketContent) return;
-
-  ticketContent.innerHTML = `
-    <div class="ticket-badge" id="printable-ticket">
-      <div class="ticket-header">
-        <div style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 1px; color: var(--accent-cyan); font-weight: 700;">Official Fest E-Pass</div>
-        <h2 style="font-size: 1.5rem; font-weight: 800; margin-top: 4px;">${escapeHtml(regData.event_title)}</h2>
-        <div class="ticket-id">#${escapeHtml(regData.id)}</div>
-      </div>
-
-      <div class="ticket-qr-wrap">
-        <img src="${regData.qr_code_data}" alt="QR E-Pass">
-      </div>
-
-      <div style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
-        Scan this QR at the venue entrance desk for instant check-in.
-      </div>
-
-      <div class="ticket-info-grid">
-        <div>
-          <div class="ticket-info-label">Participant / Lead</div>
-          <div class="ticket-info-val">${escapeHtml(regData.participant_name)}</div>
-        </div>
-        <div>
-          <div class="ticket-info-label">College</div>
-          <div class="ticket-info-val">${escapeHtml(regData.college)}</div>
-        </div>
-        <div>
-          <div class="ticket-info-label">Venue</div>
-          <div class="ticket-info-val">${escapeHtml(regData.venue)}</div>
-        </div>
-        <div>
-          <div class="ticket-info-label">Date & Time</div>
-          <div class="ticket-info-val">${escapeHtml(regData.date_time)}</div>
-        </div>
-        ${regData.team_name ? `
-        <div style="grid-column: 1/-1;">
-          <div class="ticket-info-label">Team Name</div>
-          <div class="ticket-info-val">${escapeHtml(regData.team_name)}</div>
-        </div>
-        ` : ''}
-      </div>
-    </div>
-
-    <div style="display: flex; gap: 1rem; margin-top: 1.5rem;">
-      <button class="btn btn-secondary" style="flex: 1;" onclick="window.print()">🖨️ Print Pass</button>
-      <button class="btn btn-primary" style="flex: 1;" onclick="downloadPass()">💾 Save E-Pass</button>
-    </div>
-  `;
-
-  passModal.classList.add('active');
-}
-
-// Handle Pass Lookup
-async function handlePassLookup(e) {
-  e.preventDefault();
-  const passId = document.getElementById('lookup-pass-id').value.trim();
-  if (!passId) return;
-
-  try {
-    const res = await fetch(`/api/registrations/${encodeURIComponent(passId)}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.message || 'Pass not found');
-    
-    closeModal('lookup-modal');
-    showPassModal(data.data);
-  } catch (err) {
-    alert(err.message);
-  }
-}
-
-// Announcements
-async function fetchAnnouncements() {
-  try {
-    const res = await fetch('/api/announcements');
-    const data = await res.json();
-    if (data.success && data.data.length > 0) {
-      const latest = data.data[0];
-      if (broadcastBanner && broadcastMessage) {
-        broadcastBanner.style.display = 'flex';
-        broadcastMessage.innerText = `${latest.title}: ${latest.message}`;
-      }
-    }
-  } catch (err) {
-    console.error(err);
-  }
-}
-
-// Winners Leaderboard
-async function fetchWinners() {
-  if (!winnersContainer) return;
-  try {
-    const res = await fetch('/api/announcements/winners');
-    const data = await res.json();
-    if (data.success && data.data.length > 0) {
-      winnersContainer.innerHTML = data.data.map(w => {
-        const medal = w.position === 1 ? '🥇 1st Place' : w.position === 2 ? '🥈 2nd Place' : '🥉 3rd Place';
-        return `
-          <div class="glass" style="padding: 1.25rem; border-radius: var(--radius-md); border-left: 4px solid var(--accent-amber);">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-              <span style="font-weight: 700; color: var(--accent-amber); font-size: 0.9rem;">${medal}</span>
-              <span style="font-size: 0.75rem; color: var(--text-muted);">${escapeHtml(w.category)}</span>
-            </div>
-            <h4 style="font-size: 1.1rem; color: #fff; margin-bottom: 2px;">${escapeHtml(w.winner_name)}</h4>
-            <div style="font-size: 0.85rem; color: var(--text-secondary);">${escapeHtml(w.college)}</div>
-            <div style="font-size: 0.8rem; color: var(--accent-cyan); margin-top: 0.5rem;">🎯 ${escapeHtml(w.event_title)}</div>
-          </div>
-        `;
-      }).join('');
-    } else {
-      winnersContainer.innerHTML = `
-        <div style="text-align: center; color: var(--text-muted); padding: 2rem;">
-          Results and winner announcements will be broadcasted live here during the fest!
-        </div>
-      `;
-    }
-  } catch (err) {
-    console.error(err);
-  }
-}
-
-// Helper utilities
-window.closeModal = function(modalId) {
-  const m = document.getElementById(modalId);
-  if (m) m.classList.remove('active');
-};
-
-window.openModal = function(modalId) {
-  const m = document.getElementById(modalId);
-  if (m) m.classList.add('active');
-};
-
-function showToast(msg, type = 'info') {
-  if (!toastContainer) return;
-  const toast = document.createElement('div');
-  toast.className = `toast ${type}`;
-  toast.innerHTML = `
-    <div>${msg}</div>
-    <button onclick="this.parentElement.remove()" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:1.1rem; line-height:1;">&times;</button>
-  `;
-  toastContainer.appendChild(toast);
-  setTimeout(() => {
-    if (toast.parentElement) toast.remove();
-  }, 5000);
-}
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return String(str).replace(/[&<>"']/g, m => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  })[m]);
-}
-
-window.downloadPass = function() {
-  window.print();
-};
+  Object.assign(event, changes);
+  refreshEvents();
+});
+socket.on('new_registration', ({ event_title: title }) => toast(`Someone just registered for ${title}`));
+socket.on('new_broadcast_alert', (announcement) => {
+  showNotice(announcement);
+  toast(announcement.title);
+});
+socket.on('announcements_changed', loadNotice);
+socket.on('winners_changed', loadResults);
+socket.on('winner_published', (winner) => {
+  toast(`${winner.winner_name} took place ${winner.position} in ${winner.event_title}`);
+  loadResults();
+});
+loadAll();
