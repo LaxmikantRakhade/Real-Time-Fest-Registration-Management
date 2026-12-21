@@ -1,97 +1,144 @@
-const router = require('express').Router();
+const express = require('express');
+const router = express.Router();
 const db = require('../database');
-const check = require('../lib/validate');
-const { HttpError } = require('../lib/errors');
-const { requireAdmin, requireStaff } = require('../lib/auth');
 
-// Volunteers see what they need at the gate, not email or phone.
-const findPass = db.prepare(`
-  SELECT r.id, r.event_id, r.participant_name, r.college, r.department, r.year, r.team_name,
-    r.team_members_json, r.status, r.checked_in, r.checkin_time,
-    e.title AS event_title, e.venue, e.date_time, e.is_team_event, e.registration_fee
-  FROM registrations r JOIN events e ON e.id = r.event_id
-  WHERE r.id = ?
-`);
-
-function getPass(value) {
-  const pass = findPass.get(check.passId(value));
-  if (!pass) throw new HttpError(404, 'No registration matches this pass');
-  const { team_members_json: members, ...rest } = pass;
-  return {
-    ...rest,
-    team_members: JSON.parse(members || '[]').map((member) => ({ name: member.name || String(member) })),
-    already_checked_in: pass.checked_in === 1
-  };
-}
-
-// Passes from version 1 hold JSON in the QR code, newer ones only the ID.
-function idFromQr(value) {
-  if (typeof value !== 'string' || !value.trim().startsWith('{')) return value;
+// POST /api/checkin/verify - Verify QR code scan or registration ID
+router.post('/verify', (req, res) => {
   try {
-    return JSON.parse(value).id;
-  } catch {
-    throw new HttpError(400, 'This QR code is not a PULSE pass');
-  }
-}
+    const { pass_id, qr_data } = req.body;
+    let targetId = pass_id;
 
-function eventStats(eventId) {
-  return db.prepare(`
-    SELECT COUNT(*) AS total_registered, COALESCE(SUM(checked_in), 0) AS total_checked_in
-    FROM registrations WHERE event_id = ? AND status = 'CONFIRMED'
-  `).get(eventId);
-}
+    // If raw QR data JSON was scanned, extract id
+    if (!targetId && qr_data) {
+      try {
+        const parsed = typeof qr_data === 'string' ? JSON.parse(qr_data) : qr_data;
+        targetId = parsed.id;
+      } catch {
+        targetId = qr_data;
+      }
+    }
 
-router.post('/verify', requireStaff, (req, res) => {
-  const { pass_id: passId, qr_data: qrData } = req.body || {};
-  res.json({ success: true, data: getPass(passId || idFromQr(qrData)) });
-});
+    if (!targetId) {
+      return res.status(400).json({ success: false, message: 'Please provide Pass ID or QR code data' });
+    }
 
-router.post('/confirm', requireStaff, (req, res) => {
-  const pass = getPass(req.body?.pass_id);
-  if (pass.status !== 'CONFIRMED') {
-    throw new HttpError(409, pass.status === 'WAITLISTED'
-      ? 'This person is still on the waitlist'
-      : 'This registration was cancelled');
-  }
+    const registration = db.prepare(`
+      SELECT 
+        r.*, 
+        e.title AS event_title, 
+        e.category, 
+        e.venue, 
+        e.date_time,
+        e.is_team_event
+      FROM registrations r
+      JOIN events e ON r.event_id = e.id
+      WHERE r.id = ?
+    `).get(targetId.trim());
 
-  // The condition makes sure that only one of two gates can admit a pass.
-  const checkinTime = new Date().toISOString();
-  const { changes } = db.prepare(`
-    UPDATE registrations SET checked_in = 1, checkin_time = ?
-    WHERE id = ? AND checked_in = 0 AND status = 'CONFIRMED'
-  `).run(checkinTime, pass.id);
-  if (!changes) {
-    throw new HttpError(409, 'This pass was already used', {
-      already_checked_in: true, checkin_time: pass.checkin_time
+    if (!registration) {
+      return res.status(404).json({
+        success: false,
+        message: 'Invalid Pass! No registration record matches this QR code / ID.'
+      });
+    }
+
+    let teamMembers = [];
+    if (registration.team_members_json) {
+      try {
+        teamMembers = JSON.parse(registration.team_members_json);
+      } catch (e) {
+        teamMembers = [];
+      }
+    }
+
+    res.json({
+      success: true,
+      data: {
+        ...registration,
+        team_members: teamMembers,
+        already_checked_in: registration.checked_in === 1
+      }
     });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
-
-  const stats = eventStats(pass.event_id);
-  req.io.to('staff').emit('participant_checked_in', {
-    participant_name: pass.participant_name,
-    event_id: pass.event_id,
-    event_title: pass.event_title,
-    checkin_time: checkinTime,
-    event_stats: stats
-  });
-  res.json({ success: true, message: `Welcome, ${pass.participant_name}`, data: getPass(pass.id), event_stats: stats });
 });
 
-router.post('/undo', requireAdmin, (req, res) => {
-  const pass = getPass(req.body?.pass_id);
-  if (!pass.checked_in) throw new HttpError(409, 'This pass is not checked in');
-  db.prepare('UPDATE registrations SET checked_in = 0, checkin_time = NULL WHERE id = ?').run(pass.id);
-  req.io.to('staff').emit('registrations_changed');
-  res.json({ success: true, message: 'Check-in undone', data: getPass(pass.id) });
-});
+// POST /api/checkin/confirm - Confirm check-in with duplicate prevention
+router.post('/confirm', (req, res) => {
+  try {
+    const { pass_id } = req.body;
+    if (!pass_id) {
+      return res.status(400).json({ success: false, message: 'Missing pass_id' });
+    }
 
-router.get('/recent', requireStaff, (req, res) => {
-  const data = db.prepare(`
-    SELECT r.participant_name, r.checkin_time, e.title AS event_title
-    FROM registrations r JOIN events e ON e.id = r.event_id
-    WHERE r.checked_in = 1 ORDER BY r.checkin_time DESC LIMIT 8
-  `).all();
-  res.json({ success: true, data });
+    const reg = db.prepare(`
+      SELECT r.*, e.title AS event_title, e.venue
+      FROM registrations r
+      JOIN events e ON r.event_id = e.id
+      WHERE r.id = ?
+    `).get(pass_id.trim());
+
+    if (!reg) {
+      return res.status(404).json({ success: false, message: 'Registration record not found' });
+    }
+
+    if (reg.checked_in === 1) {
+      return res.status(409).json({
+        success: false,
+        already_checked_in: true,
+        message: `⚠️ ALREADY CHECKED IN! This pass was checked in earlier on ${new Date(reg.checkin_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}. Duplicate entry denied.`,
+        data: reg
+      });
+    }
+
+    const checkinTime = new Date().toISOString();
+
+    db.prepare(`
+      UPDATE registrations
+      SET checked_in = 1, checkin_time = ?
+      WHERE id = ?
+    `).run(checkinTime, pass_id.trim());
+
+    const updated = db.prepare(`
+      SELECT r.*, e.title AS event_title
+      FROM registrations r
+      JOIN events e ON r.event_id = e.id
+      WHERE r.id = ?
+    `).get(pass_id.trim());
+
+    // Total checked in for this event
+    const eventStats = db.prepare(`
+      SELECT 
+        COUNT(*) AS total_registered,
+        SUM(CASE WHEN checked_in = 1 THEN 1 ELSE 0 END) AS total_checked_in
+      FROM registrations
+      WHERE event_id = ?
+    `).get(reg.event_id);
+
+    // Broadcast check-in event to all organizer & admin dashboards
+    if (req.io) {
+      req.io.emit('participant_checked_in', {
+        pass_id: updated.id,
+        participant_name: updated.participant_name,
+        event_id: reg.event_id,
+        event_title: reg.event_title,
+        checkin_time: checkinTime,
+        event_stats: eventStats
+      });
+    }
+
+    res.json({
+      success: true,
+      message: `✅ Entry Approved! Welcome, ${updated.participant_name}.`,
+      data: updated,
+      event_stats: eventStats
+    });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
 });
 
 module.exports = router;

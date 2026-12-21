@@ -1,106 +1,168 @@
-const router = require('express').Router();
-const { randomBytes } = require('crypto');
+const express = require('express');
+const router = express.Router();
 const db = require('../database');
-const check = require('../lib/validate');
-const { HttpError } = require('../lib/errors');
-const { requireAdmin } = require('../lib/auth');
-const { localNow } = require('../lib/time');
-const { syncSeats, getEvent, EVENT_SELECT } = require('../lib/seats');
+const { randomUUID } = require('crypto');
 
-const withStarted = (event) => ({ ...event, has_started: event.date_time <= localNow() });
-
-function findEvent(id) {
-  const event = getEvent(id);
-  if (!event) throw new HttpError(404, 'Event not found');
-  return event;
-}
-
-function readEvent(body) {
-  const isTeam = body.is_team_event === true || body.is_team_event === 1;
-  const event = {
-    title: check.text(body.title, 'Title'),
-    category: check.oneOf(body.category, 'Category', check.CATEGORIES),
-    description: check.text(body.description, 'Description', { max: 2000, required: false }),
-    venue: check.text(body.venue, 'Venue'),
-    date_time: check.dateTime(body.date_time),
-    max_capacity: check.number(body.max_capacity, 'Capacity', { min: 1 }),
-    is_team_event: isTeam ? 1 : 0,
-    min_team_size: isTeam ? check.number(body.min_team_size ?? 1, 'Minimum team size', { min: 1, max: 20 }) : 1,
-    max_team_size: isTeam ? check.number(body.max_team_size ?? 4, 'Maximum team size', { min: 1, max: 20 }) : 1,
-    registration_fee: check.number(body.registration_fee || 0, 'Fee', { integer: false }),
-    image_url: check.imageUrl(body.image_url),
-    prize_pool: check.text(body.prize_pool, 'Prize pool', { max: 60, required: false })
-  };
-  if (event.min_team_size > event.max_team_size) {
-    throw new HttpError(400, 'Minimum team size cannot be larger than the maximum');
-  }
-  return event;
-}
-
+// GET all events with live metrics
 router.get('/', (req, res) => {
-  const events = db.prepare(`${EVENT_SELECT} ORDER BY e.date_time, e.title`).all().map(withStarted);
-  res.json({ success: true, count: events.length, data: events });
+  try {
+    const events = db.prepare(`
+      SELECT 
+        e.*,
+        (e.max_capacity - e.current_registrations) AS remaining_seats,
+        (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.checked_in = 1) AS checked_in_count
+      FROM events e
+      ORDER BY e.date_time ASC
+    `).all();
+
+    res.json({ success: true, count: events.length, data: events });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
 });
 
+// GET single event by ID
 router.get('/:id', (req, res) => {
-  res.json({ success: true, data: withStarted(findEvent(req.params.id)) });
-});
+  try {
+    const event = db.prepare(`
+      SELECT 
+        e.*,
+        (e.max_capacity - e.current_registrations) AS remaining_seats,
+        (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.checked_in = 1) AS checked_in_count
+      FROM events e
+      WHERE e.id = ?
+    `).get(req.params.id);
 
-router.post('/', requireAdmin, (req, res) => {
-  const event = readEvent(req.body || {});
-  event.id = `EVT-${event.category.slice(0, 4).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`;
-  db.prepare(`
-    INSERT INTO events (id, title, category, description, venue, date_time, max_capacity, is_team_event,
-      min_team_size, max_team_size, registration_fee, image_url, prize_pool)
-    VALUES (@id, @title, @category, @description, @venue, @date_time, @max_capacity, @is_team_event,
-      @min_team_size, @max_team_size, @registration_fee, @image_url, @prize_pool)
-  `).run(event);
+    if (!event) {
+      return res.status(404).json({ success: false, message: 'Event not found' });
+    }
 
-  const created = withStarted(getEvent(event.id));
-  req.io.emit('events_changed');
-  res.status(201).json({ success: true, message: 'Event created', data: created });
-});
-
-router.put('/:id', requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const existing = findEvent(id);
-  const changes = readEvent({ ...existing, ...req.body });
-  if (changes.max_capacity < existing.current_registrations) {
-    throw new HttpError(400, `Capacity cannot be below the ${existing.current_registrations} confirmed registrations`);
+    res.json({ success: true, data: event });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
-  // FULL is worked out from the seat count, so it counts as OPEN here.
-  const requested = req.body?.status ?? existing.status;
-  const status = check.oneOf(requested === 'FULL' ? 'OPEN' : requested, 'Status', check.EVENT_STATUSES);
+});
 
-  const promoted = db.transaction(() => {
+// CREATE new event (Admin)
+router.post('/', (req, res) => {
+  try {
+    const {
+      title, category, description, venue, date_time, 
+      max_capacity, is_team_event, min_team_size, max_team_size, 
+      registration_fee, image_url, prize_pool
+    } = req.body;
+
+    if (!title || !category || !venue || !date_time || !max_capacity) {
+      return res.status(400).json({ success: false, message: 'Missing required event fields' });
+    }
+
+    const id = 'EVT-' + (category.substring(0, 4).toUpperCase()) + '-' + randomUUID().substring(0, 4).toUpperCase();
+
     db.prepare(`
-      UPDATE events SET title = @title, category = @category, description = @description, venue = @venue,
-        date_time = @date_time, max_capacity = @max_capacity, is_team_event = @is_team_event,
-        min_team_size = @min_team_size, max_team_size = @max_team_size, registration_fee = @registration_fee,
-        image_url = @image_url, prize_pool = @prize_pool, status = @status
-      WHERE id = @id
-    `).run({ ...changes, status, id });
-    return syncSeats(id).promoted;
-  })();
+      INSERT INTO events (
+        id, title, category, description, venue, date_time,
+        max_capacity, current_registrations, is_team_event,
+        min_team_size, max_team_size, registration_fee, image_url, prize_pool, status
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?,
+        ?, 0, ?,
+        ?, ?, ?, ?, ?, 'OPEN'
+      )
+    `).run(
+      id, title, category, description || '', venue, date_time,
+      parseInt(max_capacity), is_team_event ? 1 : 0,
+      parseInt(min_team_size || 1), parseInt(max_team_size || 1),
+      parseFloat(registration_fee || 0), image_url || '', prize_pool || 'TBA'
+    );
 
-  req.io.emit('events_changed');
-  req.io.to('staff').emit('registrations_changed');
-  res.json({ success: true, message: 'Event updated', data: withStarted(getEvent(id)), promoted: promoted.length });
+    const created = db.prepare('SELECT * FROM events WHERE id = ?').get(id);
+
+    // Emit live event creation
+    if (req.io) {
+      req.io.emit('event_created', created);
+    }
+
+    res.status(201).json({ success: true, message: 'Event created successfully', data: created });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
 });
 
-router.delete('/:id', requireAdmin, (req, res) => {
-  const event = findEvent(req.params.id);
-  const { total } = db.prepare(`
-    SELECT COUNT(*) AS total FROM registrations WHERE event_id = ? AND status != 'CANCELLED'
-  `).get(event.id);
-  // Deleting an event also deletes its registrations, so that needs a clear yes.
-  if (total > 0 && req.query.force !== 'true') {
-    throw new HttpError(409, `This event has ${total} registrations`, { registrations: total });
+// UPDATE event capacity / details
+router.put('/:id', (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = db.prepare('SELECT * FROM events WHERE id = ?').get(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Event not found' });
+    }
+
+    const {
+      title, category, description, venue, date_time,
+      max_capacity, status, prize_pool, registration_fee
+    } = req.body;
+
+    const newCapacity = max_capacity !== undefined ? parseInt(max_capacity) : existing.max_capacity;
+    
+    // Auto adjust status if capacity reached
+    let newStatus = status || existing.status;
+    if (existing.current_registrations >= newCapacity) {
+      newStatus = 'FULL';
+    } else if (newStatus === 'FULL' && existing.current_registrations < newCapacity) {
+      newStatus = 'OPEN';
+    }
+
+    db.prepare(`
+      UPDATE events SET
+        title = COALESCE(?, title),
+        category = COALESCE(?, category),
+        description = COALESCE(?, description),
+        venue = COALESCE(?, venue),
+        date_time = COALESCE(?, date_time),
+        max_capacity = ?,
+        status = ?,
+        prize_pool = COALESCE(?, prize_pool),
+        registration_fee = COALESCE(?, registration_fee)
+      WHERE id = ?
+    `).run(
+      title, category, description, venue, date_time,
+      newCapacity, newStatus, prize_pool, registration_fee, id
+    );
+
+    const updated = db.prepare(`
+      SELECT e.*, (e.max_capacity - e.current_registrations) AS remaining_seats
+      FROM events e WHERE e.id = ?
+    `).get(id);
+
+    if (req.io) {
+      req.io.emit('event_updated', updated);
+    }
+
+    res.json({ success: true, message: 'Event updated successfully', data: updated });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
-  db.prepare('DELETE FROM events WHERE id = ?').run(event.id);
-  req.io.emit('events_changed');
-  req.io.to('staff').emit('registrations_changed');
-  res.json({ success: true, message: 'Event deleted' });
+});
+
+// DELETE event
+router.delete('/:id', (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = db.prepare('SELECT * FROM events WHERE id = ?').get(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Event not found' });
+    }
+
+    db.prepare('DELETE FROM events WHERE id = ?').run(id);
+
+    if (req.io) {
+      req.io.emit('event_deleted', { id });
+    }
+
+    res.json({ success: true, message: 'Event deleted successfully' });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
 });
 
 module.exports = router;
