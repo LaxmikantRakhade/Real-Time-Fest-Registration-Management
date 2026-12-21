@@ -1,31 +1,26 @@
 {
-  "name": "pulse-fest",
-  "version": "2.0.0",
-  "main": "server.js",
+  "name": "seqa-shri-postlab",
+  "version": "1.0.0",
+  "main": "index.js",
   "scripts": {
     "start": "node server.js",
-    "test": "jest --forceExit",
-    "dev": "node --watch server.js",
-    "seed": "node scripts/seed-demo.js"
+    "test": "jest --runInBand --detectOpenHandles --forceExit"
   },
+  "keywords": [],
+  "author": "",
   "license": "ISC",
-  "description": "Real-time college fest registration with QR passes, waitlists and gate check-in",
+  "description": "",
   "dependencies": {
     "better-sqlite3": "^13.0.3",
+    "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
-    "express-rate-limit": "^8.7.6",
-    "helmet": "^9.0.0",
-    "html5-qrcode": "^2.3.9",
     "qrcode": "^1.5.4",
-    "socket.io": "^4.8.3"
+    "socket.io": "^4.8.3",
+    "uuid": "^14.0.2"
   },
   "devDependencies": {
     "jest": "^29.7.0",
-    "socket.io-client": "^4.8.4",
     "supertest": "^7.2.2"
-  },
-  "engines": {
-    "node": ">=22"
   }
 }

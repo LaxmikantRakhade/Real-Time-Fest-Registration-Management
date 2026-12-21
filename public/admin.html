@@ -2,164 +2,350 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Dashboard | PULSE</title>
-  <meta name="description" content="Staff dashboard for PULSE.">
-  <meta name="robots" content="noindex">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Admin & Management Console | PULSE 2026</title>
+  
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@700;800&family=Instrument+Sans:wght@400;600&display=swap">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  
   <link rel="stylesheet" href="/css/style.css">
-  <script src="/socket.io/socket.io.js" defer></script>
-  <script src="/js/common.js" defer></script>
-  <script src="/js/admin.js" defer></script>
+  <script src="/socket.io/socket.io.js"></script>
 </head>
-<body>
-  <header class="site-header">
-    <div class="wrap">
-      <a class="brand" href="/"><img src="/favicon.svg" alt="">PULSE</a>
-      <nav class="site-nav" aria-label="Main">
-        <a href="/admin.html">Dashboard</a>
-        <a href="/scanner.html">Gate scanner</a>
-        <button class="link" type="button" id="logout" hidden>Sign out</button>
-      </nav>
-    </div>
-  </header>
-  <main class="login panel" id="login" hidden>
-    <h1 style="font-size: 1.6rem">Staff sign in</h1>
-    <form id="login-form" class="stack" style="margin-top: 1rem">
-      <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
-      <p class="form-error" role="alert" hidden></p>
-      <button class="btn block">Sign in</button>
-    </form>
-  </main>
+<body style="padding-bottom: 5rem;">
 
-  <main class="wrap page stack" id="app" hidden>
-    <div class="row between">
-      <h1>Dashboard</h1>
-      <button class="btn" type="button" id="new-event">Create event</button>
+  <!-- Navbar -->
+  <nav class="navbar glass">
+    <div style="display: flex; align-items: center; gap: 1rem;">
+      <a href="/" class="brand">
+        <div class="brand-icon">📊</div>
+        <div class="brand-text">
+          <h1>PULSE Fest Console</h1>
+          <p>Real-Time Operations & Analytics</p>
+        </div>
+      </a>
+      <span class="live-badge" style="margin-left: 1rem;">
+        <span class="pulse-dot"></span> Live Sync Active
+      </span>
     </div>
-    <dl class="kpis" id="kpis"></dl>
 
-    <div class="columns">
-      <section class="panel">
-        <h2>Events</h2>
-        <div class="table-scroll">
-          <table>
-            <thead><tr><th>Event</th><th>Seats</th><th>Waitlist</th><th>Arrived</th><th></th></tr></thead>
-            <tbody id="events-body"></tbody>
+    <div class="nav-links">
+      <a href="/" class="nav-link" target="_blank">🌐 Participant Portal</a>
+      <a href="/scanner.html" class="nav-link" target="_blank">📷 Check-in Portal</a>
+      <button class="btn btn-primary" onclick="openModal('new-event-modal')">+ Create Event</button>
+    </div>
+  </nav>
+
+  <main style="max-width: 1380px; margin: 2rem auto; padding: 0 2rem;">
+    
+    <!-- KPI Overview Cards -->
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1.5rem; margin-bottom: 2.5rem;">
+      <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg); border-left: 4px solid var(--accent-primary);">
+        <div style="font-size: 0.8rem; color: var(--text-secondary); text-transform: uppercase; font-weight: 600;">Total Registrations</div>
+        <div style="font-size: 2.25rem; font-weight: 800; color: #fff; margin-top: 4px;" id="kpi-total-regs">0</div>
+        <div style="font-size: 0.8rem; color: var(--accent-cyan); margin-top: 4px;">⚡ Instant real-time count</div>
+      </div>
+
+      <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg); border-left: 4px solid var(--accent-emerald);">
+        <div style="font-size: 0.8rem; color: var(--text-secondary); text-transform: uppercase; font-weight: 600;">Checked-in Attendees</div>
+        <div style="font-size: 2.25rem; font-weight: 800; color: #fff; margin-top: 4px;" id="kpi-checked-in">0</div>
+        <div style="font-size: 0.8rem; color: var(--accent-emerald); margin-top: 4px;" id="kpi-checkin-pct">0% turnaround</div>
+      </div>
+
+      <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg); border-left: 4px solid var(--accent-amber);">
+        <div style="font-size: 0.8rem; color: var(--text-secondary); text-transform: uppercase; font-weight: 600;">Total Fee Collected</div>
+        <div style="font-size: 2.25rem; font-weight: 800; color: #fff; margin-top: 4px;" id="kpi-revenue">₹0</div>
+        <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 4px;">Across all registered teams</div>
+      </div>
+
+      <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg); border-left: 4px solid var(--accent-secondary);">
+        <div style="font-size: 0.8rem; color: var(--text-secondary); text-transform: uppercase; font-weight: 600;">Active Events</div>
+        <div style="font-size: 2.25rem; font-weight: 800; color: #fff; margin-top: 4px;" id="kpi-total-events">0</div>
+        <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 4px;">Tech, Cultural & Gaming</div>
+      </div>
+    </div>
+
+    <!-- Main Grid: Events & Analytics Breakdown -->
+    <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 2rem; margin-bottom: 2.5rem;">
+      
+      <!-- Event Capacity & Check-in Status Table -->
+      <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg);">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem;">
+          <h3 style="font-size: 1.25rem; font-weight: 700;">Live Event Quotas & Check-in Status</h3>
+          <button class="btn btn-secondary" style="font-size: 0.8rem; padding: 4px 10px;" onclick="loadDashboardData()">🔄 Refresh</button>
+        </div>
+
+        <div class="data-table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Event</th>
+                <th>Capacity / Booked</th>
+                <th>Live Check-ins</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="events-table-body">
+              <!-- Dynamically populated -->
+            </tbody>
           </table>
         </div>
-      </section>
-      <div class="stack">
-        <section class="panel">
-          <h3>Send an announcement</h3>
-          <form id="announcement-form" class="stack" style="margin-top: 0.75rem">
-            <label>Title<input name="title" required maxlength="120"></label>
-            <label>Message<textarea name="message" rows="2" required maxlength="500"></textarea></label>
-            <label>About<select name="event_id" data-events="The whole fest"></select></label>
-            <p class="form-error" role="alert" hidden></p>
-            <button class="btn">Send to everyone</button>
+      </div>
+
+      <!-- Quick Actions & Insights Column -->
+      <div style="display: flex; flex-direction: column; gap: 1.5rem;">
+        
+        <!-- Live Broadcast Tool -->
+        <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg);">
+          <h4 style="font-size: 1.1rem; font-weight: 700; margin-bottom: 0.5rem;">📢 Live Alert Broadcaster</h4>
+          <p style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 1rem;">Instantly push notification alerts to all attendees.</p>
+
+          <form id="broadcast-form">
+            <div class="form-group">
+              <input type="text" id="alert-title" class="form-control" placeholder="Alert Title (e.g. Schedule Update)" required style="padding: 0.5rem 0.8rem; font-size: 0.85rem;">
+            </div>
+            <div class="form-group">
+              <textarea id="alert-message" class="form-control" rows="2" placeholder="Message content..." required style="padding: 0.5rem 0.8rem; font-size: 0.85rem;"></textarea>
+            </div>
+            <div class="form-group">
+              <select id="alert-event-select" class="form-control" style="padding: 0.5rem 0.8rem; font-size: 0.85rem;">
+                <option value="">All Events (Global)</option>
+              </select>
+            </div>
+            <button type="submit" class="btn btn-primary" style="width: 100%; font-size: 0.85rem; padding: 0.5rem;">Send Broadcast</button>
           </form>
-          <ul class="list" id="announcement-list"></ul>
-        </section>
-        <section class="panel">
-          <h3>Top colleges</h3><ul class="list" id="colleges"></ul>
-          <h3 style="margin-top: 1.25rem">Top departments</h3><ul class="list" id="departments"></ul>
-        </section>
+        </div>
+
+        <!-- Demographics Breakdown -->
+        <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg);">
+          <h4 style="font-size: 1rem; font-weight: 700; margin-bottom: 0.75rem;">🎓 Top Department Registrations</h4>
+          <ul id="dept-list" style="list-style: none;">
+            <!-- Populated dynamically -->
+          </ul>
+
+          <h4 style="font-size: 1rem; font-weight: 700; margin-top: 1.25rem; margin-bottom: 0.75rem;">🏷️ Category Distribution</h4>
+          <ul id="category-list" style="list-style: none;">
+            <!-- Populated dynamically -->
+          </ul>
+        </div>
       </div>
     </div>
 
-    <section class="panel">
-      <div class="row between">
-        <h2>Registrations</h2>
-        <a class="btn plain compact" href="/api/stats/export-csv">Export CSV</a>
+    <!-- Live Registrations Management & Export Table -->
+    <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg); margin-bottom: 2.5rem;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.25rem;">
+        <div>
+          <h3 style="font-size: 1.25rem; font-weight: 700;">Participant Registrations Registry</h3>
+          <p style="font-size: 0.8rem; color: var(--text-secondary);">Real-time searchable participant records</p>
+        </div>
+
+        <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
+          <input type="text" id="reg-search-input" class="form-control" placeholder="Search name, email, pass ID..." style="width: 220px; font-size: 0.85rem; padding: 0.4rem 0.8rem;">
+          
+          <select id="reg-filter-event" class="form-control" style="width: 180px; font-size: 0.85rem; padding: 0.4rem 0.8rem;">
+            <option value="">All Events</option>
+          </select>
+
+          <select id="reg-filter-status" class="form-control" style="width: 150px; font-size: 0.85rem; padding: 0.4rem 0.8rem;">
+            <option value="">All Check-in Status</option>
+            <option value="1">Checked In Only</option>
+            <option value="0">Pending Check-in</option>
+          </select>
+
+          <a href="/api/stats/export-csv" class="btn btn-success" style="font-size: 0.85rem; padding: 0.4rem 0.9rem;">📥 Export CSV</a>
+        </div>
       </div>
-      <form class="filters" id="filters">
-        <input type="search" name="search" placeholder="Name, email, phone, college or pass ID" aria-label="Search registrations">
-        <select name="event_id" data-events="All events" aria-label="Event"></select>
-        <select name="state" aria-label="State">
-          <option value="">All states</option>
-          <option value="status=CONFIRMED&amp;checked_in=0">Not arrived</option>
-          <option value="checked_in=1">Arrived</option>
-          <option value="status=WAITLISTED">Waitlisted</option>
-          <option value="status=CANCELLED">Cancelled</option>
-        </select>
-      </form>
-      <div class="table-scroll">
-        <table>
-          <thead><tr><th>Pass</th><th>Name</th><th>College</th><th>Event</th><th>State</th><th></th></tr></thead>
-          <tbody id="registrations-body"></tbody>
+
+      <div class="data-table-container">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Pass ID</th>
+              <th>Participant</th>
+              <th>College & Dept</th>
+              <th>Event</th>
+              <th>Status</th>
+              <th>Pass</th>
+            </tr>
+          </thead>
+          <tbody id="regs-table-body">
+            <!-- Populated dynamically -->
+          </tbody>
         </table>
       </div>
-      <div class="row between" style="margin-top: 1rem">
-        <span class="muted small" id="page-info"></span>
-        <div class="row">
-          <button class="btn plain compact" type="button" id="previous-page">Previous</button>
-          <button class="btn plain compact" type="button" id="next-page">Next</button>
-        </div>
-      </div>
-    </section>
+    </div>
 
-    <section class="panel">
-      <h2>Publish a result</h2>
-      <p class="muted small">Publishing the same event and place again replaces the earlier result.</p>
-      <form id="winner-form" class="stack" style="margin-top: 1rem">
-        <div class="fields">
-          <label>Event<select name="event_id" data-events required></select></label>
-          <label>Place<select name="position"><option value="1">1st</option><option value="2">2nd</option><option value="3">3rd</option></select></label>
-          <label>Winner or team<input name="winner_name" required maxlength="120"></label>
-          <label>College<input name="college" required maxlength="120"></label>
-          <label>Prize<input name="prize_title" maxlength="120"></label>
+    <!-- Winner Results Publishing Section -->
+    <div class="glass" style="padding: 1.5rem; border-radius: var(--radius-lg);">
+      <h3 style="font-size: 1.25rem; font-weight: 700; margin-bottom: 0.5rem;">🏆 Publish Winner & Leaderboard Results</h3>
+      <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1.5rem;">Announce event winners with real-time push to the participant screens.</p>
+
+      <form id="winner-form" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)) 150px; gap: 1rem; align-items: end;">
+        <div>
+          <label class="form-label">Event</label>
+          <select id="winner-event-select" class="form-control" required></select>
         </div>
-        <p class="form-error" role="alert" hidden></p>
-        <div><button class="btn">Publish result</button></div>
+        <div>
+          <label class="form-label">Position</label>
+          <select id="winner-position" class="form-control">
+            <option value="1">🥇 1st Place (Winner)</option>
+            <option value="2">🥈 2nd Place (Runner Up)</option>
+            <option value="3">🥉 3rd Place (2nd Runner Up)</option>
+          </select>
+        </div>
+        <div>
+          <label class="form-label">Winner Name / Team</label>
+          <input type="text" id="winner-name" class="form-control" placeholder="e.g. NeoMatrix Team" required>
+        </div>
+        <div>
+          <label class="form-label">College / Affiliation</label>
+          <input type="text" id="winner-college" class="form-control" placeholder="e.g. Stanford / IIT" required>
+        </div>
+        <div>
+          <label class="form-label">Prize / Trophy</label>
+          <input type="text" id="winner-prize" class="form-control" placeholder="e.g. ₹25,000 + Gold Trophy">
+        </div>
+        <div>
+          <button type="submit" class="btn btn-primary" style="width: 100%; height: 42px;">Publish Result</button>
+        </div>
       </form>
-      <ul class="list" id="winner-list"></ul>
-    </section>
+    </div>
+
   </main>
 
-  <dialog id="event-dialog" aria-labelledby="event-title">
-    <div class="dialog-head">
-      <div><h2 id="event-title">Create event</h2></div>
-      <button class="close" type="button" data-close aria-label="Close">&times;</button>
-    </div>
-    <form id="event-form" class="stack">
-      <input type="hidden" name="id">
-      <label>Title<input name="title" required maxlength="120"></label>
-      <div class="fields">
-        <label>Category<select name="category"><option>Technical</option><option>Cultural</option><option>Gaming</option><option>Workshop</option><option>Literary</option></select></label>
-        <label id="status-field">Registration<select name="status"><option value="OPEN">Open</option><option value="CLOSED">Closed</option><option value="COMPLETED">Event completed</option></select></label>
-        <label>Venue<input name="venue" required maxlength="120"></label>
-        <label>Date and time<input name="date_time" type="datetime-local" required></label>
-        <label>Seats (teams for team events)<input name="max_capacity" type="number" min="1" max="100000" required></label>
-        <label>Fee (₹)<input name="registration_fee" type="number" min="0" step="any" value="0"></label>
-        <label>Prize pool<input name="prize_pool" maxlength="60" placeholder="₹20,000"></label>
-        <label>Image link<input name="image_url" type="url" maxlength="500" placeholder="https://"></label>
-      </div>
-      <label class="check"><input type="checkbox" name="is_team_event"> Team event</label>
-      <div class="fields" id="team-size" hidden>
-        <label>Smallest team<input name="min_team_size" type="number" min="1" max="20" value="2"></label>
-        <label>Largest team<input name="max_team_size" type="number" min="1" max="20" value="4"></label>
-      </div>
-      <label>Description<textarea name="description" rows="3" maxlength="2000"></textarea></label>
-      <p class="form-error" role="alert" hidden></p>
-      <div class="row between">
-        <button class="btn">Save event</button>
-        <button class="btn danger" type="button" id="delete-event">Delete event</button>
-      </div>
-    </form>
-  </dialog>
+  <!-- Create Event Modal -->
+  <div class="modal-backdrop" id="new-event-modal">
+    <div class="modal-content glass" style="max-width: 600px;">
+      <button class="modal-close" onclick="closeModal('new-event-modal')">&times;</button>
+      <h2 style="font-size: 1.4rem; font-weight: 800; margin-bottom: 1.5rem;">Create New Fest Event</h2>
 
-  <dialog id="details-dialog" aria-labelledby="details-title">
-    <div class="dialog-head">
-      <div><h2 id="details-title">Registration</h2></div>
-      <button class="close" type="button" data-close aria-label="Close">&times;</button>
-    </div>
-    <div id="details"></div>
-  </dialog>
+      <form id="new-event-form">
+        <div class="form-group">
+          <label class="form-label">Event Title *</label>
+          <input type="text" id="evt-title" class="form-control" placeholder="e.g. UI/UX Design Sprint" required>
+        </div>
 
-  <div id="toasts" popover="manual" role="status"></div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+          <div class="form-group">
+            <label class="form-label">Category *</label>
+            <select id="evt-category" class="form-control">
+              <option value="Technical">Technical</option>
+              <option value="Cultural">Cultural</option>
+              <option value="Gaming">Gaming</option>
+              <option value="Workshop">Workshop</option>
+              <option value="Literary">Literary</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Max Capacity (Seats) *</label>
+            <input type="number" id="evt-capacity" class="form-control" placeholder="50" min="1" required>
+          </div>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+          <div class="form-group">
+            <label class="form-label">Venue Location *</label>
+            <input type="text" id="evt-venue" class="form-control" placeholder="e.g. Audi B, 3rd Floor" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Date & Time *</label>
+            <input type="text" id="evt-time" class="form-control" placeholder="2026-09-14 10:00 AM" required>
+          </div>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+          <div class="form-group">
+            <label class="form-label">Registration Fee (₹)</label>
+            <input type="number" id="evt-fee" class="form-control" placeholder="0" min="0">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Prize Pool</label>
+            <input type="text" id="evt-prize" class="form-control" placeholder="₹20,000">
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">Banner Image URL</label>
+          <input type="url" id="evt-image" class="form-control" placeholder="https://images.unsplash.com/...">
+        </div>
+
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; color: #fff; cursor: pointer;">
+            <input type="checkbox" id="evt-team"> This is a Team Event
+          </label>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+          <div class="form-group">
+            <label class="form-label">Min Team Size</label>
+            <input type="number" id="evt-min-team" class="form-control" value="1" min="1">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Max Team Size</label>
+            <input type="number" id="evt-max-team" class="form-control" value="4" min="1">
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">Description</label>
+          <textarea id="evt-desc" class="form-control" rows="3" placeholder="Overview of guidelines and rules..."></textarea>
+        </div>
+
+        <button type="submit" class="btn btn-primary" style="width: 100%; margin-top: 1rem;">Create Event & Broadcast</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit Event Modal -->
+  <div class="modal-backdrop" id="edit-event-modal">
+    <div class="modal-content glass" style="max-width: 500px;">
+      <button class="modal-close" onclick="closeModal('edit-event-modal')">&times;</button>
+      <h3 style="font-size: 1.3rem; font-weight: 800; margin-bottom: 1.5rem;">Edit Event Capacity & Status</h3>
+
+      <form id="edit-event-form">
+        <input type="hidden" id="edit-evt-id">
+
+        <div class="form-group">
+          <label class="form-label">Event Title</label>
+          <input type="text" id="edit-evt-title" class="form-control" required>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+          <div class="form-group">
+            <label class="form-label">Max Capacity</label>
+            <input type="number" id="edit-evt-capacity" class="form-control" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Status</label>
+            <select id="edit-evt-status" class="form-control">
+              <option value="OPEN">OPEN</option>
+              <option value="FULL">FULL</option>
+              <option value="CLOSED">CLOSED</option>
+              <option value="COMPLETED">COMPLETED</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">Venue</label>
+          <input type="text" id="edit-evt-venue" class="form-control" required>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">Date & Time</label>
+          <input type="text" id="edit-evt-time" class="form-control" required>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">Prize Pool</label>
+          <input type="text" id="edit-evt-prize" class="form-control">
+        </div>
+
+        <button type="submit" class="btn btn-primary" style="width: 100%; margin-top: 1rem;">Save Changes</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/js/admin.js"></script>
 </body>
 </html>
